@@ -1,0 +1,238 @@
+package handler
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	authv1 "github.com/hashinnadin/TradeCore/services/auth/gen/auth/v1"
+	"github.com/hashinnadin/TradeCore/services/auth/internal/repository"
+	"github.com/hashinnadin/TradeCore/services/auth/internal/service"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"gorm.io/gorm"
+)
+
+type AuthGRPCServer struct {
+	authv1.UnimplementedAuthServiceServer
+	authService         *service.AuthService
+	refreshTokenService *service.RefreshTokenService
+	jwtManager          *service.JWTManager
+}
+
+func NewAuthGRPCServer(
+	db *gorm.DB,
+	jwtManager *service.JWTManager,
+) *AuthGRPCServer {
+	userRepo := repository.NewUserRepository(db)
+	refreshTokenRepo := repository.NewRefreshTokenRepository(db)
+
+	refreshTokenService := service.NewRefreshTokenService(
+		refreshTokenRepo,
+	)
+
+	authService := service.NewAuthService(
+		userRepo,
+		refreshTokenService,
+	)
+
+	return &AuthGRPCServer{
+		authService:         authService,
+		refreshTokenService: refreshTokenService,
+		jwtManager:          jwtManager,
+	}
+}
+
+// Register creates a new user account.
+func (s *AuthGRPCServer) Register(
+	ctx context.Context,
+	req *authv1.RegisterRequest,
+) (*authv1.RegisterResponse, error) {
+	email := strings.TrimSpace(req.GetEmail())
+	password := req.GetPassword()
+	fullName := strings.TrimSpace(req.GetFullName())
+
+	if email == "" || password == "" || fullName == "" {
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"email, password and full name are required",
+		)
+	}
+
+	userID, err := s.authService.Register(
+		ctx,
+		email,
+		password,
+		fullName,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+
+		case errors.Is(err, service.ErrEmailExists):
+			return nil, status.Error(codes.AlreadyExists, "email already registered")
+
+		default:
+			return nil, status.Error(codes.Internal, "registration failed")
+		}
+	}
+
+	return &authv1.RegisterResponse{
+		UserId: userID.String(),
+		Email:  strings.ToLower(strings.TrimSpace(email)),
+	}, nil
+}
+
+// Login authenticates a user and returns access and refresh tokens.
+func (s *AuthGRPCServer) Login(
+	ctx context.Context,
+	req *authv1.LoginRequest,
+) (*authv1.LoginResponse, error) {
+	email := strings.TrimSpace(req.GetEmail())
+	password := req.GetPassword()
+
+	if email == "" || password == "" {
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"email and password are required",
+		)
+	}
+
+	user, accessToken, refreshToken, err := s.authService.Login(
+		ctx,
+		email,
+		password,
+		s.jwtManager,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			return nil, status.Error(codes.InvalidArgument, "invalid login input")
+
+		case errors.Is(err, service.ErrInvalidCredentials):
+			return nil, status.Error(codes.Unauthenticated, "invalid email or password")
+
+		case errors.Is(err, service.ErrInactiveAccount):
+			return nil, status.Error(codes.PermissionDenied, "account is not active")
+
+		default:
+			return nil, status.Error(codes.Internal, "login failed")
+		}
+	}
+
+	return &authv1.LoginResponse{
+		UserId:       user.ID.String(),
+		Email:        user.Email,
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+	}, nil
+}
+
+// RefreshToken validates the old refresh token and issues new tokens.
+// RefreshToken validates the old refresh token and issues new tokens.
+func (s *AuthGRPCServer) RefreshToken(
+	ctx context.Context,
+	req *authv1.RefreshTokenRequest,
+) (*authv1.RefreshTokenResponse, error) {
+	rawToken := strings.TrimSpace(req.GetRefreshToken())
+
+	if rawToken == "" {
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"refresh token is required",
+		)
+	}
+
+	newRefreshToken, userID, err := s.refreshTokenService.Rotate(
+		ctx,
+		rawToken,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidRefreshToken),
+			errors.Is(err, service.ErrExpiredRefreshToken),
+			errors.Is(err, service.ErrRevokedRefreshToken):
+			return nil, status.Error(
+				codes.Unauthenticated,
+				"invalid refresh token",
+			)
+		default:
+			return nil, status.Error(
+				codes.Internal,
+				"could not refresh session",
+			)
+		}
+	}
+
+	user, err := s.authService.FindUserByID(ctx, userID.String())
+	if err != nil {
+		return nil, status.Error(
+			codes.Unauthenticated,
+			"account not found",
+		)
+	}
+
+	if user.Status != "active" {
+		return nil, status.Error(
+			codes.PermissionDenied,
+			"account is not active",
+		)
+	}
+
+	newAccessToken, err := s.jwtManager.GenerateAccessToken(
+		user.ID.String(),
+		user.Email,
+	)
+	if err != nil {
+		return nil, status.Error(
+			codes.Internal,
+			"could not generate access token",
+		)
+	}
+
+	return &authv1.RefreshTokenResponse{
+		AccessToken:  newAccessToken,
+		RefreshToken: newRefreshToken,
+	}, nil
+}
+
+// Logout revokes a refresh token.
+func (s *AuthGRPCServer) Logout(
+	ctx context.Context,
+	req *authv1.LogoutRequest,
+) (*authv1.LogoutResponse, error) {
+	rawToken := strings.TrimSpace(req.GetRefreshToken())
+
+	if rawToken == "" {
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"refresh token is required",
+		)
+	}
+
+	err := s.refreshTokenService.Revoke(ctx, rawToken)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidRefreshToken),
+			errors.Is(err, service.ErrExpiredRefreshToken),
+			errors.Is(err, service.ErrRevokedRefreshToken):
+			return nil, status.Error(
+				codes.Unauthenticated,
+				"invalid or expired refresh token",
+			)
+
+		default:
+			return nil, status.Error(
+				codes.Internal,
+				"could not log out",
+			)
+		}
+	}
+
+	return &authv1.LogoutResponse{
+		Success: true,
+	}, nil
+}
+

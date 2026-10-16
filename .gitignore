@@ -1,0 +1,18 @@
+.env
+secrets
+# Go build outputs
+*.exe
+*.test
+coverage.out
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Private keys
+*.pem
+
+# Environment examples
+!.env.example
