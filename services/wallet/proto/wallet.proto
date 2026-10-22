@@ -1,0 +1,126 @@
+syntax = "proto3";
+
+package wallet.v1;
+
+option go_package = "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1;walletv1";
+
+service WalletService {
+  // Create a virtual wallet for the authenticated user.
+  rpc CreateWallet(CreateWalletRequest)
+      returns (CreateWalletResponse);
+
+  // Get the authenticated user's wallet balance.
+  rpc GetBalance(GetBalanceRequest)
+      returns (GetBalanceResponse);
+
+  // Add virtual funds to the wallet.
+  rpc AddFunds(AddFundsRequest)
+      returns (AddFundsResponse);
+
+  // Withdraw virtual funds from the wallet.
+  rpc WithdrawFunds(WithdrawFundsRequest)
+      returns (WithdrawFundsResponse);
+
+  // Get wallet transaction history.
+  rpc GetTransactionHistory(GetTransactionHistoryRequest)
+      returns (GetTransactionHistoryResponse);
+
+  // Reserve funds for a buy order.
+  rpc ReserveFunds(ReserveFundsRequest)
+      returns (ReserveFundsResponse);
+
+  // Release reserved funds when an order is cancelled.
+  rpc ReleaseFunds(ReleaseFundsRequest)
+      returns (ReleaseFundsResponse);
+}
+
+// Create wallet
+
+message CreateWalletRequest {}
+
+message CreateWalletResponse {
+  string wallet_id = 1;
+  string currency = 2;
+  string available_balance = 3;
+  string reserved_balance = 4;
+}
+
+// Get balance
+
+message GetBalanceRequest {}
+
+message GetBalanceResponse {
+  string wallet_id = 1;
+  string currency = 2;
+  string available_balance = 3;
+  string reserved_balance = 4;
+}
+
+// Add virtual funds
+
+message AddFundsRequest {
+  string amount = 1;
+  string idempotency_key = 2;
+}
+
+message AddFundsResponse {
+  string transaction_id = 1;
+  string available_balance = 2;
+  string reserved_balance = 3;
+}
+
+// Withdraw virtual funds
+
+message WithdrawFundsRequest {
+  string amount = 1;
+  string idempotency_key = 2;
+}
+
+message WithdrawFundsResponse {
+  string transaction_id = 1;
+  string available_balance = 2;
+  string reserved_balance = 3;
+}
+
+// Transaction history
+
+message GetTransactionHistoryRequest {
+  int32 limit = 1;
+  int32 offset = 2;
+}
+
+message WalletTransaction {
+  string transaction_id = 1;
+  string transaction_type = 2;
+  string amount = 3;
+  string status = 4;
+  string created_at = 5;
+}
+
+message GetTransactionHistoryResponse {
+  repeated WalletTransaction transactions = 1;
+}
+
+// Reserve funds for a buy order.
+message ReserveFundsRequest {
+  string order_id = 1;
+  string amount = 2;
+  string idempotency_key = 3;
+}
+
+message ReserveFundsResponse {
+  string available_balance = 1;
+  string reserved_balance = 2;
+}
+
+// Release part or all of the reserved funds for an order.
+message ReleaseFundsRequest {
+  string order_id = 1;
+  string amount = 2;
+  string idempotency_key = 3;
+}
+
+message ReleaseFundsResponse {
+  string available_balance = 1;
+  string reserved_balance = 2;
+}

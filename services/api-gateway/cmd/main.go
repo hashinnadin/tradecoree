@@ -23,6 +23,13 @@ func main() {
 	}
 	defer conn.Close()
 
+	// Connect to Wallet Service.
+	walletClient, walletConn, err := client.NewWalletClient()
+	if err != nil {
+		log.Fatalf("Failed to connect to Wallet Service: %v", err)
+	}
+	defer walletConn.Close()
+
 	// Load JWT public key and initialize middleware.
 	publicKeyPath := os.Getenv("JWT_PUBLIC_KEY_PATH")
 	if publicKeyPath == "" {
@@ -36,6 +43,8 @@ func main() {
 
 	// Initialize handlers.
 	authHandler := authhandler.NewAuthHandler(authClient)
+
+	walletHandler := authhandler.NewWalletHandler(walletClient)
 
 	// Initialize Gin router.
 	r := gin.Default()
@@ -66,6 +75,7 @@ func main() {
 			"user_id": userID,
 		})
 	})
+	protected.GET("/wallet/balance", walletHandler.GetWalletBalance)
 
 	log.Println("API Gateway running on :8080")
 

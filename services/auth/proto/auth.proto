@@ -3,6 +3,7 @@ syntax = "proto3";
 package auth.v1;
 
 option go_package = "github.com/hashinnadin/TradeCore/services/auth/gen/auth/v1;authv1";
+
 service AuthService {
   // User registration
   rpc Register(RegisterRequest) returns (RegisterResponse);
