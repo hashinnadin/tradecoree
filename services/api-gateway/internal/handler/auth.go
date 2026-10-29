@@ -4,9 +4,8 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/response"
 	authv1 "github.com/hashinnadin/TradeCore/services/auth/gen/auth/v1"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type AuthHandler struct {
@@ -31,9 +30,11 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	var req registerRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid registration details",
-		})
+		response.WriteError(
+			c,
+			http.StatusBadRequest,
+			"Invalid registration details",
+		)
 		return
 	}
 
@@ -46,24 +47,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		},
 	)
 	if err != nil {
-		grpcStatus, ok := status.FromError(err)
-		if ok && grpcStatus.Code() == codes.AlreadyExists {
-			c.JSON(http.StatusConflict, gin.H{
-				"error": "Email already registered",
-			})
-			return
-		}
-
-		if ok && grpcStatus.Code() == codes.InvalidArgument {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": "Invalid registration details",
-			})
-			return
-		}
-
-		c.JSON(http.StatusBadGateway, gin.H{
-			"error": "Registration service unavailable or request failed",
-		})
+		response.HandleGRPCError(c, "Register", err)
 		return
 	}
 
@@ -84,9 +68,11 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	var req loginRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Email and password are required",
-		})
+		response.WriteError(
+			c,
+			http.StatusBadRequest,
+			"Email and password are required",
+		)
 		return
 	}
 
@@ -97,9 +83,8 @@ func (h *AuthHandler) Login(c *gin.Context) {
 			Password: req.Password,
 		},
 	)
-
 	if err != nil {
-		h.handleAuthError(c, err, "login")
+		response.HandleGRPCError(c, "Login", err)
 		return
 	}
 
@@ -121,9 +106,11 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 	var req refreshRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Refresh token is required",
-		})
+		response.WriteError(
+			c,
+			http.StatusBadRequest,
+			"Refresh token is required",
+		)
 		return
 	}
 
@@ -134,7 +121,7 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 		},
 	)
 	if err != nil {
-		h.handleAuthError(c, err, "refresh")
+		response.HandleGRPCError(c, "RefreshToken", err)
 		return
 	}
 
@@ -154,9 +141,11 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	var req logoutRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Refresh token is required",
-		})
+		response.WriteError(
+			c,
+			http.StatusBadRequest,
+			"Refresh token is required",
+		)
 		return
 	}
 
@@ -167,52 +156,11 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 		},
 	)
 	if err != nil {
-		h.handleAuthError(c, err, "logout")
+		response.HandleGRPCError(c, "Logout", err)
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": result.GetSuccess(),
 	})
-}
-
-// -------------------- ERROR HANDLING --------------------
-
-func (h *AuthHandler) handleAuthError(
-	c *gin.Context,
-	err error,
-	operation string,
-) {
-	grpcStatus, ok := status.FromError(err)
-
-	if !ok {
-		c.JSON(http.StatusBadGateway, gin.H{
-			"error": "Authentication service unavailable",
-		})
-		return
-	}
-
-	switch grpcStatus.Code() {
-	case codes.InvalidArgument:
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid request",
-		})
-
-	case codes.Unauthenticated:
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"error": "Invalid or expired authentication token",
-		})
-
-	case codes.PermissionDenied:
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": "Operation not permitted",
-		})
-
-	default:
-		c.JSON(http.StatusBadGateway, gin.H{
-			"error": "Authentication service unavailable or request failed",
-		})
-	}
-
-	_ = operation
 }

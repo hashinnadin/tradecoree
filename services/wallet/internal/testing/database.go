@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/hashinnadin/TradeCore/services/wallet/migrations"
 	"github.com/joho/godotenv"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -65,6 +66,11 @@ func ConnectTestDatabase() (*gorm.DB, error) {
 	if err := sqlDB.Ping(); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping wallet test database: %w", err)
+	}
+
+	if err := migrations.Apply(db); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate wallet test database: %w", err)
 	}
 
 	return db, nil

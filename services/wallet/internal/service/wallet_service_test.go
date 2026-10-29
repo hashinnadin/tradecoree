@@ -2,6 +2,7 @@ package service
 
 import (
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -331,5 +332,897 @@ func TestReserveFundsInsufficientBalance(t *testing.T) {
 
 	if count != 0 {
 		t.Errorf("expected 0 reservation transactions, got %d", count)
+	}
+}
+
+func TestReserveFundsIdempotency(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	orderID := uuid.New()
+	idempotencyKey := "test-reserve-idempotency-" + uuid.NewString()
+
+	// First reserve request
+	_, err := svc.ReserveFunds(
+		userID,
+		orderID,
+		30000,
+		idempotencyKey,
+	)
+	if err != nil {
+		t.Fatalf("first reserve failed: %v", err)
+	}
+
+	// Send the same request again
+	_, err = svc.ReserveFunds(
+		userID,
+		orderID,
+		30000,
+		idempotencyKey,
+	)
+	if err != nil {
+		t.Fatalf("second reserve failed: %v", err)
+	}
+
+	// Check wallet balance
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	if wallet.AvailableBalance != 70000 {
+		t.Errorf(
+			"expected available balance 70000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	if wallet.ReservedBalance != 30000 {
+		t.Errorf(
+			"expected reserved balance 30000 paise, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Check the number of reserve transactions
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND order_id = ?",
+			wallet.ID,
+			model.TransactionReserve,
+			orderID,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count reserve transactions: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 reserve transaction, got %d", count)
+	}
+}
+
+func TestReleaseFundsSuccess(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	orderID := uuid.New()
+
+	// Step 1: Reserve ₹300 first.
+	reserveKey := "test-release-reserve-" + uuid.NewString()
+	_, err := svc.ReserveFunds(
+		userID,
+		orderID,
+		30000,
+		reserveKey,
+	)
+	if err != nil {
+		t.Fatalf("reserve funds failed: %v", err)
+	}
+
+	// Step 2: Release ₹300.
+	releaseKey := "test-release-" + uuid.NewString()
+	_, err = svc.ReleaseFunds(
+		userID,
+		orderID,
+		30000,
+		releaseKey,
+	)
+	if err != nil {
+		t.Fatalf("release funds failed: %v", err)
+	}
+
+	// Step 3: Fetch the wallet from the database.
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 4: Check available balance.
+	if wallet.AvailableBalance != 100000 {
+		t.Errorf(
+			"expected available balance 100000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 5: Check reserved balance.
+	if wallet.ReservedBalance != 0 {
+		t.Errorf(
+			"expected reserved balance 0, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Step 6: Check that one RELEASE transaction exists.
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND order_id = ?",
+			wallet.ID,
+			model.TransactionRelease,
+			orderID,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count release transactions: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 release transaction, got %d", count)
+	}
+}
+
+func TestReleaseFundsPartial(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	orderID := uuid.New()
+
+	// Step 1: Reserve ₹300
+	reserveKey := "test-partial-reserve-" + uuid.NewString()
+
+	_, err := svc.ReserveFunds(
+		userID,
+		orderID,
+		30000,
+		reserveKey,
+	)
+	if err != nil {
+		t.Fatalf("reserve funds failed: %v", err)
+	}
+
+	// Step 2: Release only ₹100
+	releaseKey := "test-partial-release-" + uuid.NewString()
+
+	_, err = svc.ReleaseFunds(
+		userID,
+		orderID,
+		10000,
+		releaseKey,
+	)
+	if err != nil {
+		t.Fatalf("partial release failed: %v", err)
+	}
+
+	// Step 3: Fetch wallet from database
+	var wallet model.Wallet
+
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 4: Check available balance
+	if wallet.AvailableBalance != 80000 {
+		t.Errorf(
+			"expected available balance 80000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 5: Check reserved balance
+	if wallet.ReservedBalance != 20000 {
+		t.Errorf(
+			"expected reserved balance 20000 paise, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Step 6: Check RELEASE transaction count
+	var count int64
+
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND order_id = ?",
+			wallet.ID,
+			model.TransactionRelease,
+			orderID,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count release transactions: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 release transaction, got %d", count)
+	}
+}
+
+func TestReleaseFundsInsufficientAmount(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	orderID := uuid.New()
+
+	// Step 1: Reserve ₹300
+	reserveKey := "test-insufficient-release-reserve-" + uuid.NewString()
+
+	_, err := svc.ReserveFunds(
+		userID,
+		orderID,
+		30000,
+		reserveKey,
+	)
+	if err != nil {
+		t.Fatalf("reserve funds failed: %v", err)
+	}
+
+	// Step 2: Try to release ₹400
+	releaseKey := "test-insufficient-release-" + uuid.NewString()
+
+	_, err = svc.ReleaseFunds(
+		userID,
+		orderID,
+		40000,
+		releaseKey,
+	)
+
+	// Step 3: Release should fail
+	if err == nil {
+		t.Fatal("expected error when releasing more than reserved amount")
+	}
+
+	// Step 4: Fetch wallet from database
+	var wallet model.Wallet
+
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 5: Available balance should remain ₹700
+	if wallet.AvailableBalance != 70000 {
+		t.Errorf(
+			"expected available balance 70000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 6: Reserved balance should remain ₹300
+	if wallet.ReservedBalance != 30000 {
+		t.Errorf(
+			"expected reserved balance 30000 paise, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Step 7: No RELEASE transaction should be created
+	var count int64
+
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND order_id = ?",
+			wallet.ID,
+			model.TransactionRelease,
+			orderID,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count release transactions: %v", err)
+	}
+
+	if count != 0 {
+		t.Errorf("expected 0 release transactions, got %d", count)
+	}
+}
+
+func TestReleaseFundsIdempotency(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	orderID := uuid.New()
+
+	// Step 1: Reserve ₹300
+	reserveKey := "test-release-idempotency-reserve-" + uuid.NewString()
+
+	_, err := svc.ReserveFunds(
+		userID,
+		orderID,
+		30000,
+		reserveKey,
+	)
+	if err != nil {
+		t.Fatalf("reserve funds failed: %v", err)
+	}
+
+	// Step 2: Create one release request for ₹100
+	releaseKey := "test-release-idempotency-" + uuid.NewString()
+
+	_, err = svc.ReleaseFunds(
+		userID,
+		orderID,
+		10000,
+		releaseKey,
+	)
+	if err != nil {
+		t.Fatalf("first release failed: %v", err)
+	}
+
+	// Step 3: Retry the exact same request with the same key
+	_, err = svc.ReleaseFunds(
+		userID,
+		orderID,
+		10000,
+		releaseKey,
+	)
+	if err != nil {
+		t.Fatalf("second release retry failed: %v", err)
+	}
+
+	// Step 4: Fetch wallet
+	var wallet model.Wallet
+
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 5: Verify available balance is ₹800
+	if wallet.AvailableBalance != 80000 {
+		t.Errorf(
+			"expected available balance 80000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 6: Verify reserved balance is ₹200
+	if wallet.ReservedBalance != 20000 {
+		t.Errorf(
+			"expected reserved balance 20000 paise, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Step 7: Verify only one RELEASE transaction exists
+	var count int64
+
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND order_id = ?",
+			wallet.ID,
+			model.TransactionRelease,
+			orderID,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count release transactions: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 release transaction, got %d", count)
+	}
+}
+
+func TestReleaseFundsWrongOrder(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	// Step 1: Create two different orders
+	orderA := uuid.New()
+	orderB := uuid.New()
+
+	// Step 2: Reserve ₹300 for Order A
+	reserveKey := "test-wrong-order-reserve-" + uuid.NewString()
+
+	_, err := svc.ReserveFunds(
+		userID,
+		orderA,
+		30000,
+		reserveKey,
+	)
+	if err != nil {
+		t.Fatalf("reserve funds failed: %v", err)
+	}
+
+	// Step 3: Try to release Order A's ₹300 using Order B
+	releaseKey := "test-wrong-order-release-" + uuid.NewString()
+
+	_, err = svc.ReleaseFunds(
+		userID,
+		orderB,
+		30000,
+		releaseKey,
+	)
+
+	// Step 4: Release should fail
+	if err == nil {
+		t.Fatal("expected error when releasing funds for the wrong order")
+	}
+
+	// Step 5: Fetch wallet from database
+	var wallet model.Wallet
+
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 6: Verify available balance remains ₹700
+	if wallet.AvailableBalance != 70000 {
+		t.Errorf(
+			"expected available balance 70000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 7: Verify reserved balance remains ₹300
+	if wallet.ReservedBalance != 30000 {
+		t.Errorf(
+			"expected reserved balance 30000 paise, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Step 8: Verify no RELEASE transaction was created for Order B
+	var count int64
+
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND order_id = ?",
+			wallet.ID,
+			model.TransactionRelease,
+			orderB,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count release transactions: %v", err)
+	}
+
+	if count != 0 {
+		t.Errorf(
+			"expected 0 release transactions for Order B, got %d",
+			count,
+		)
+	}
+}
+
+func TestAddFundsSuccess(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	// Step 1: Add ₹500 to the wallet
+	idempotencyKey := "test-add-funds-" + uuid.NewString()
+
+	_, err := svc.AddFunds(
+		userID,
+		50000,
+		idempotencyKey,
+	)
+	if err != nil {
+		t.Fatalf("add funds failed: %v", err)
+	}
+
+	// Step 2: Fetch wallet from database
+	var wallet model.Wallet
+
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 3: Verify available balance is ₹1500
+	if wallet.AvailableBalance != 150000 {
+		t.Errorf(
+			"expected available balance 150000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 4: Verify reserved balance remains ₹0
+	if wallet.ReservedBalance != 0 {
+		t.Errorf(
+			"expected reserved balance 0, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Step 5: Verify one DEPOSIT transaction exists
+	var count int64
+
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND idempotency_key = ?",
+			wallet.ID,
+			model.TransactionDeposit,
+			idempotencyKey,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count deposit transactions: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 deposit transaction, got %d", count)
+	}
+}
+
+func TestAddFundsIdempotency(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	// Step 1: Use one idempotency key for both requests
+	idempotencyKey := "test-add-funds-idempotency-" + uuid.NewString()
+
+	// Step 2: First deposit of ₹500
+	_, err := svc.AddFunds(userID, 50000, idempotencyKey)
+	if err != nil {
+		t.Fatalf("first add funds failed: %v", err)
+	}
+
+	// Step 3: Retry the same request with the same key
+	_, err = svc.AddFunds(userID, 50000, idempotencyKey)
+	if err != nil {
+		t.Fatalf("second add funds retry failed: %v", err)
+	}
+
+	// Step 4: Fetch wallet
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 5: Balance should be ₹1500, not ₹2000
+	if wallet.AvailableBalance != 150000 {
+		t.Errorf(
+			"expected available balance 150000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 6: Only one DEPOSIT transaction should exist
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND idempotency_key = ?",
+			wallet.ID,
+			model.TransactionDeposit,
+			idempotencyKey,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count deposit transactions: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 deposit transaction, got %d", count)
+	}
+}
+
+func TestAddFundsInvalidAmount(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	invalidAmounts := []int64{0, -50000}
+
+	for _, amount := range invalidAmounts {
+		idempotencyKey := "test-add-funds-invalid-" + uuid.NewString()
+
+		_, err := svc.AddFunds(userID, amount, idempotencyKey)
+		if err == nil {
+			t.Errorf("expected error for invalid amount %d", amount)
+		}
+	}
+
+	// Check wallet balance remains ₹1000
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	if wallet.AvailableBalance != 100000 {
+		t.Errorf(
+			"expected available balance 100000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// No DEPOSIT transaction should be created
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ?",
+			wallet.ID,
+			model.TransactionDeposit,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count deposit transactions: %v", err)
+	}
+
+	if count != 0 {
+		t.Errorf("expected 0 deposit transactions, got %d", count)
+	}
+}
+
+func TestAddFundsWrongIdempotencyKey(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	// Step 1: First request adds ₹500
+	idempotencyKey := "test-add-funds-wrong-key-" + uuid.NewString()
+
+	_, err := svc.AddFunds(userID, 50000, idempotencyKey)
+	if err != nil {
+		t.Fatalf("first add funds failed: %v", err)
+	}
+
+	// Step 2: Same key, but a different amount: ₹700
+	_, err = svc.AddFunds(userID, 70000, idempotencyKey)
+
+	// Step 3: The second request must be rejected
+	if err == nil {
+		t.Fatal("expected error for the same idempotency key with a different amount")
+	}
+
+	// Step 4: Fetch wallet
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).
+		First(&wallet).Error; err != nil {
+		t.Fatalf("failed to fetch wallet: %v", err)
+	}
+
+	// Step 5: Balance must remain ₹1500
+	if wallet.AvailableBalance != 150000 {
+		t.Errorf(
+			"expected available balance 150000 paise, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 6: Only one DEPOSIT transaction should exist
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).
+		Where(
+			"wallet_id = ? AND type = ? AND idempotency_key = ?",
+			wallet.ID,
+			model.TransactionDeposit,
+			idempotencyKey,
+		).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count deposit transactions: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 deposit transaction, got %d", count)
+	}
+}
+
+func TestCreateWalletSuccess(t *testing.T) {
+	svc, db, _ := setupWalletTest(t)
+
+	// Step 1: Create a new user ID
+	userID := uuid.New()
+
+	// Step 2: Create wallet for the new user
+	wallet, err := svc.CreateWallet(userID)
+	if err != nil {
+		t.Fatalf("create wallet failed: %v", err)
+	}
+
+	// Step 3: Verify wallet is returned
+	if wallet == nil {
+		t.Fatal("expected wallet, got nil")
+	}
+
+	// Step 4: Verify user ID
+	if wallet.UserID != userID {
+		t.Errorf(
+			"expected user ID %s, got %s",
+			userID,
+			wallet.UserID,
+		)
+	}
+
+	// Step 5: Verify initial available balance is ₹0
+	if wallet.AvailableBalance != 0 {
+		t.Errorf(
+			"expected available balance 0, got %d",
+			wallet.AvailableBalance,
+		)
+	}
+
+	// Step 6: Verify initial reserved balance is ₹0
+	if wallet.ReservedBalance != 0 {
+		t.Errorf(
+			"expected reserved balance 0, got %d",
+			wallet.ReservedBalance,
+		)
+	}
+
+	// Step 7: Verify currency is INR
+	if wallet.Currency != "INR" {
+		t.Errorf(
+			"expected currency INR, got %s",
+			wallet.Currency,
+		)
+	}
+
+	// Step 8: Verify wallet exists in database
+	var count int64
+
+	if err := db.Model(&model.Wallet{}).
+		Where("user_id = ?", userID).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count wallets: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 wallet, got %d", count)
+	}
+
+	// Step 9: Clean up the wallet created by this test
+	if err := db.Where("user_id = ?", userID).
+		Delete(&model.Wallet{}).Error; err != nil {
+		t.Errorf("failed to clean up test wallet: %v", err)
+	}
+}
+
+func TestGetOrCreateWallet_ExistingWallet(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	wallet1, err := svc.walletRepository.GetOrCreateWallet(userID)
+	if err != nil {
+		t.Fatalf("GetOrCreateWallet failed: %v", err)
+	}
+
+	wallet2, err := svc.walletRepository.GetOrCreateWallet(userID)
+	if err != nil {
+		t.Fatalf("GetOrCreateWallet second call failed: %v", err)
+	}
+
+	if wallet1.ID != wallet2.ID {
+		t.Fatal("expected the same wallet to be returned")
+	}
+
+	var count int64
+	if err := db.Model(&model.Wallet{}).
+		Where("user_id = ?", userID).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count wallets: %v", err)
+	}
+
+	if count != 1 {
+		t.Fatalf("expected 1 wallet, got %d", count)
+	}
+}
+
+func TestGetOrCreateWallet_CreatesWallet(t *testing.T) {
+	svc, db, _ := setupWalletTest(t)
+
+	userID := uuid.New()
+
+	wallet, err := svc.walletRepository.GetOrCreateWallet(userID)
+	if err != nil {
+		t.Fatalf("GetOrCreateWallet failed: %v", err)
+	}
+
+	if wallet.UserID != userID {
+		t.Fatal("wallet user ID does not match")
+	}
+
+	if wallet.Currency != "INR" {
+		t.Fatalf("expected INR, got %s", wallet.Currency)
+	}
+
+	if wallet.AvailableBalance != 0 {
+		t.Fatalf("expected available balance 0, got %d", wallet.AvailableBalance)
+	}
+
+	if wallet.ReservedBalance != 0 {
+		t.Fatalf("expected reserved balance 0, got %d", wallet.ReservedBalance)
+	}
+
+	if err := db.Unscoped().Where("user_id = ?", userID).
+		Delete(&model.Wallet{}).Error; err != nil {
+		t.Fatalf("failed to clean up test wallet: %v", err)
+	}
+}
+
+func TestGetOrCreateWallet_Concurrent(t *testing.T) {
+	svc, db, _ := setupWalletTest(t)
+
+	userID := uuid.New()
+
+	const goroutines = 10
+
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	walletIDs := make(chan uuid.UUID, goroutines)
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			wallet, err := svc.walletRepository.GetOrCreateWallet(userID)
+			if err != nil {
+				errs <- err
+				return
+			}
+
+			walletIDs <- wallet.ID
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	close(walletIDs)
+
+	for err := range errs {
+		t.Errorf("GetOrCreateWallet failed: %v", err)
+	}
+
+	var expectedID uuid.UUID
+	for id := range walletIDs {
+		if expectedID == uuid.Nil {
+			expectedID = id
+			continue
+		}
+
+		if id != expectedID {
+			t.Errorf("expected same wallet ID, got different IDs: %s and %s", expectedID, id)
+		}
+	}
+
+	var count int64
+	if err := db.Model(&model.Wallet{}).
+		Where("user_id = ?", userID).
+		Count(&count).Error; err != nil {
+		t.Fatalf("failed to count wallets: %v", err)
+	}
+
+	if count != 1 {
+		t.Errorf("expected 1 wallet, got %d", count)
+	}
+
+	if err := db.Unscoped().Where("user_id = ?", userID).
+		Delete(&model.Wallet{}).Error; err != nil {
+		t.Errorf("failed to clean up test wallet: %v", err)
+	}
+}
+
+func TestGetBalance(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+
+	wallet, err := svc.GetBalance(userID)
+	if err != nil {
+		t.Fatalf("GetBalance failed: %v", err)
+	}
+
+	if wallet == nil {
+		t.Fatal("expected wallet, got nil")
+	}
+
+	if wallet.UserID != userID {
+		t.Errorf("expected user ID %s, got %s", userID, wallet.UserID)
+	}
+
+	if wallet.Currency != "INR" {
+		t.Errorf("expected currency INR, got %s", wallet.Currency)
+	}
+
+	if wallet.AvailableBalance != 100000 {
+		t.Errorf("expected available balance 100000, got %d", wallet.AvailableBalance)
+	}
+
+	if wallet.ReservedBalance != 0 {
+		t.Errorf("expected reserved balance 0, got %d", wallet.ReservedBalance)
+	}
+
+	_ = db // db is returned by the setup helper.
+}
+
+func TestGetBalance_InvalidUserID(t *testing.T) {
+	svc, _, _ := setupWalletTest(t)
+
+	_, err := svc.GetBalance(uuid.Nil)
+	if err == nil {
+		t.Fatal("expected error for invalid user ID, got nil")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/google/uuid"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
@@ -27,44 +28,77 @@ func NewWalletHandler(walletService *service.WalletService) *WalletHandler {
 }
 
 // userIDFromContext retrieves the authenticated user ID from gRPC metadata.
-// The API Gateway must validate the JWT and forward this identity.
-// The Wallet Service must only trust metadata from authenticated internal callers.
 func userIDFromContext(ctx context.Context) (uuid.UUID, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return uuid.Nil, status.Error(codes.Unauthenticated, "missing authentication metadata")
+		return uuid.Nil, status.Error(
+			codes.Unauthenticated,
+			"missing authentication metadata",
+		)
 	}
 
 	values := md.Get("user-id")
 	if len(values) == 0 || values[0] == "" {
-		return uuid.Nil, status.Error(codes.Unauthenticated, "missing user identity")
+		return uuid.Nil, status.Error(
+			codes.Unauthenticated,
+			"missing user identity",
+		)
 	}
 
 	userID, err := uuid.Parse(values[0])
 	if err != nil {
-		return uuid.Nil, status.Error(codes.Unauthenticated, "invalid user identity")
+		return uuid.Nil, status.Error(
+			codes.Unauthenticated,
+			"invalid user identity",
+		)
 	}
 
 	return userID, nil
 }
 
+// toGRPCError converts service errors into appropriate gRPC status errors.
 func toGRPCError(err error) error {
 	if err == nil {
 		return nil
 	}
 
-	if errors.Is(err, model.ErrInsufficientBalance) ||
-		err.Error() == "insufficient available balance" {
-		return status.Error(codes.FailedPrecondition, "insufficient available balance")
+	log.Printf("Wallet service error: %v", err)
+
+	switch {
+	case errors.Is(err, model.ErrUserIDRequired),
+		errors.Is(err, model.ErrInvalidWalletOrOrderID),
+		errors.Is(err, model.ErrInvalidAmount),
+		errors.Is(err, model.ErrInvalidReleaseAmount),
+		errors.Is(err, model.ErrIdempotencyKeyRequired):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, model.ErrIdempotencyKeyConflict):
+		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, model.ErrInsufficientBalance),
+		errors.Is(err, model.ErrInsufficientReservedFunds),
+		errors.Is(err, model.ErrReleaseExceedsReservation),
+		errors.Is(err, model.ErrReleasedExceedsReservation):
+		return status.Error(
+			codes.FailedPrecondition,
+			err.Error(),
+		)
+	case errors.Is(err, model.ErrWalletNotFound),
+		errors.Is(err, gorm.ErrRecordNotFound):
+		return status.Error(
+			codes.NotFound,
+			"wallet not found",
+		)
+	case errors.Is(err, model.ErrBalanceOverflow),
+		errors.Is(err, model.ErrReservedBalanceOverflow):
+		return status.Error(codes.OutOfRange, err.Error())
 	}
 
-	if errors.Is(err, model.ErrWalletNotFound) ||
-		errors.Is(err, gorm.ErrRecordNotFound) {
-		return status.Error(codes.NotFound, "wallet not found")
-	}
-
-	return status.Error(codes.Internal, "wallet operation failed")
+	// Unknown service error.
+	return status.Error(
+		codes.Internal,
+		"wallet operation failed",
+	)
 }
+
 func (h *WalletHandler) CreateWallet(
 	ctx context.Context,
 	req *walletv1.CreateWalletRequest,
@@ -120,7 +154,10 @@ func (h *WalletHandler) AddFunds(
 
 	amount, err := parsePaise(req.GetAmount())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid amount")
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"invalid amount",
+		)
 	}
 
 	wallet, err := h.walletService.AddFunds(
@@ -149,7 +186,10 @@ func (h *WalletHandler) WithdrawFunds(
 
 	amount, err := parsePaise(req.GetAmount())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid amount")
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"invalid amount",
+		)
 	}
 
 	wallet, err := h.walletService.WithdrawFunds(
@@ -188,13 +228,16 @@ func (h *WalletHandler) GetTransactionHistory(
 	response := &walletv1.GetTransactionHistoryResponse{}
 
 	for _, tx := range transactions {
-		response.Transactions = append(response.Transactions, &walletv1.WalletTransaction{
-			TransactionId:   tx.ID.String(),
-			TransactionType: string(tx.Type),
-			Amount:          formatPaise(tx.Amount),
-			Status:          string(tx.Status),
-			CreatedAt:       tx.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
-		})
+		response.Transactions = append(
+			response.Transactions,
+			&walletv1.WalletTransaction{
+				TransactionId:   tx.ID.String(),
+				TransactionType: string(tx.Type),
+				Amount:          formatPaise(tx.Amount),
+				Status:          string(tx.Status),
+				CreatedAt:       tx.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
+			},
+		)
 	}
 
 	return response, nil
@@ -211,12 +254,18 @@ func (h *WalletHandler) ReserveFunds(
 
 	orderID, err := uuid.Parse(req.GetOrderId())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid order ID")
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"invalid order ID",
+		)
 	}
 
 	amount, err := parsePaise(req.GetAmount())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid amount")
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"invalid amount",
+		)
 	}
 
 	wallet, err := h.walletService.ReserveFunds(
@@ -246,12 +295,18 @@ func (h *WalletHandler) ReleaseFunds(
 
 	orderID, err := uuid.Parse(req.GetOrderId())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid order ID")
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"invalid order ID",
+		)
 	}
 
 	amount, err := parsePaise(req.GetAmount())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, "invalid amount")
+		return nil, status.Error(
+			codes.InvalidArgument,
+			"invalid amount",
+		)
 	}
 
 	wallet, err := h.walletService.ReleaseFunds(
@@ -278,5 +333,6 @@ func parsePaise(value string) (int64, error) {
 func formatPaise(amount int64) string {
 	rupees := amount / 100
 	paise := amount % 100
+
 	return fmt.Sprintf("%d.%02d", rupees, paise)
 }

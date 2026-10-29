@@ -10,6 +10,7 @@ import (
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/handler"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/service"
+	"github.com/hashinnadin/TradeCore/services/wallet/migrations"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
 )
@@ -33,6 +34,10 @@ func main() {
 	defer sqlDB.Close()
 
 	log.Println("Wallet database connected successfully.")
+	if err := migrations.Apply(db); err != nil {
+		log.Fatalf("Wallet database migration failed: %v", err)
+	}
+	log.Println("Wallet database migration completed.")
 
 	walletRepo := repository.NewWalletRepository(db)
 	transactionRepo := repository.NewTransactionRepository(db)

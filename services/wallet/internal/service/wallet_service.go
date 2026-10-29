@@ -34,7 +34,7 @@ func (s *WalletService) CreateWallet(
 	userID uuid.UUID,
 ) (*model.Wallet, error) {
 	if userID == uuid.Nil {
-		return nil, errors.New("user ID is required")
+		return nil, model.ErrUserIDRequired
 	}
 
 	var wallet model.Wallet
@@ -66,7 +66,7 @@ func (s *WalletService) GetBalance(
 	userID uuid.UUID,
 ) (*model.Wallet, error) {
 	if userID == uuid.Nil {
-		return nil, errors.New("user ID is required")
+		return nil, model.ErrUserIDRequired
 	}
 
 	return s.walletRepository.GetOrCreateWallet(userID)
@@ -79,15 +79,15 @@ func (s *WalletService) AddFunds(
 	idempotencyKey string,
 ) (*model.Wallet, error) {
 	if userID == uuid.Nil {
-		return nil, errors.New("user ID is required")
+		return nil, model.ErrUserIDRequired
 	}
 
 	if amount <= 0 {
-		return nil, errors.New("amount must be greater than zero")
+		return nil, model.ErrInvalidAmount
 	}
 
 	if idempotencyKey == "" {
-		return nil, errors.New("idempotency key is required")
+		return nil, model.ErrIdempotencyKeyRequired
 	}
 
 	var wallet model.Wallet
@@ -100,7 +100,7 @@ func (s *WalletService) AddFunds(
 			First(&wallet).Error
 
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.New("wallet not found; create the wallet first")
+			return model.ErrWalletNotFound
 		}
 		if err != nil {
 			return err
@@ -115,9 +115,7 @@ func (s *WalletService) AddFunds(
 			if existing.WalletID != wallet.ID ||
 				existing.Type != model.TransactionDeposit ||
 				existing.Amount != amount {
-				return errors.New(
-					"idempotency key already used for a different request",
-				)
+				return model.ErrIdempotencyKeyConflict
 			}
 
 			return nil
@@ -130,7 +128,7 @@ func (s *WalletService) AddFunds(
 		// Prevent int64 overflow.
 		maxInt64 := int64(^uint64(0) >> 1)
 		if wallet.AvailableBalance > maxInt64-amount {
-			return errors.New("wallet balance overflow")
+			return model.ErrBalanceOverflow
 		}
 
 		wallet.AvailableBalance += amount
@@ -174,15 +172,15 @@ func (s *WalletService) WithdrawFunds(
 	idempotencyKey string,
 ) (*model.Wallet, error) {
 	if userID == uuid.Nil {
-		return nil, errors.New("user ID is required")
+		return nil, model.ErrUserIDRequired
 	}
 
 	if amount <= 0 {
-		return nil, errors.New("amount must be greater than zero")
+		return nil, model.ErrInvalidAmount
 	}
 
 	if idempotencyKey == "" {
-		return nil, errors.New("idempotency key is required")
+		return nil, model.ErrIdempotencyKeyRequired
 	}
 
 	var wallet model.Wallet
@@ -194,7 +192,7 @@ func (s *WalletService) WithdrawFunds(
 			First(&wallet).Error
 
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.New("wallet not found")
+			return model.ErrWalletNotFound
 		}
 		if err != nil {
 			return err
@@ -209,9 +207,7 @@ func (s *WalletService) WithdrawFunds(
 			if existing.WalletID != wallet.ID ||
 				existing.Type != model.TransactionWithdraw ||
 				existing.Amount != amount {
-				return errors.New(
-					"idempotency key already used for a different request",
-				)
+				return model.ErrIdempotencyKeyConflict
 			}
 
 			return nil
@@ -222,7 +218,7 @@ func (s *WalletService) WithdrawFunds(
 		}
 
 		if wallet.AvailableBalance < amount {
-			return errors.New("insufficient available balance")
+			return model.ErrInsufficientBalance
 		}
 
 		wallet.AvailableBalance -= amount
@@ -288,15 +284,15 @@ func (s *WalletService) ReserveFunds(
 	idempotencyKey string,
 ) (*model.Wallet, error) {
 	if userID == uuid.Nil || orderID == uuid.Nil {
-		return nil, errors.New("user ID and order ID are required")
+		return nil, model.ErrInvalidWalletOrOrderID
 	}
 
 	if amount <= 0 {
-		return nil, errors.New("amount must be greater than zero")
+		return nil, model.ErrInvalidAmount
 	}
 
 	if idempotencyKey == "" {
-		return nil, errors.New("idempotency key is required")
+		return nil, model.ErrIdempotencyKeyRequired
 	}
 
 	var wallet model.Wallet
@@ -313,9 +309,7 @@ func (s *WalletService) ReserveFunds(
 				existing.OrderID == nil ||
 				*existing.OrderID != orderID ||
 				existing.Amount != amount {
-				return errors.New(
-					"idempotency key already used for a different request",
-				)
+				return model.ErrIdempotencyKeyConflict
 			}
 
 			// Verify that the transaction belongs to this user's wallet.
@@ -326,7 +320,7 @@ func (s *WalletService) ReserveFunds(
 			).First(&wallet).Error
 
 			if err != nil {
-				return errors.New("transaction does not belong to this user")
+				return model.ErrIdempotencyKeyConflict
 			}
 
 			return nil
@@ -343,12 +337,12 @@ func (s *WalletService) ReserveFunds(
 			return err
 		}
 		if wallet.AvailableBalance < amount {
-			return errors.New("insufficient available balance")
+			return model.ErrInsufficientBalance
 		}
 
 		maxInt64 := int64(^uint64(0) >> 1)
 		if wallet.ReservedBalance > maxInt64-amount {
-			return errors.New("reserved balance overflow")
+			return model.ErrReservedBalanceOverflow
 		}
 
 		wallet.AvailableBalance -= amount
@@ -385,13 +379,13 @@ func (s *WalletService) ReleaseFunds(
 	idempotencyKey string,
 ) (*model.Wallet, error) {
 	if userID == uuid.Nil || orderID == uuid.Nil {
-		return nil, errors.New("user ID and order ID are required")
+		return nil, model.ErrInvalidWalletOrOrderID
 	}
 	if amount <= 0 {
-		return nil, errors.New("release amount must be greater than zero")
+		return nil, model.ErrInvalidReleaseAmount
 	}
 	if idempotencyKey == "" {
-		return nil, errors.New("idempotency key is required")
+		return nil, model.ErrIdempotencyKeyRequired
 	}
 
 	var wallet model.Wallet
@@ -416,9 +410,7 @@ func (s *WalletService) ReleaseFunds(
 				existing.OrderID == nil ||
 				*existing.OrderID != orderID ||
 				existing.Amount != amount {
-				return errors.New(
-					"idempotency key already used for a different request",
-				)
+				return model.ErrIdempotencyKeyConflict
 			}
 			return nil
 		}
@@ -459,20 +451,20 @@ func (s *WalletService) ReleaseFunds(
 		}
 
 		if totalReleased > totalReserved {
-			return errors.New("released amount exceeds reserved amount")
+			return model.ErrReleasedExceedsReservation
 		}
 
 		releasable := totalReserved - totalReleased
 		if amount > releasable {
-			return errors.New("release amount exceeds remaining reservation")
+			return model.ErrReleaseExceedsReservation
 		}
 		if wallet.ReservedBalance < amount {
-			return errors.New("reserved balance is insufficient")
+			return model.ErrInsufficientReservedFunds
 		}
 
 		maxInt64 := int64(^uint64(0) >> 1)
 		if wallet.AvailableBalance > maxInt64-amount {
-			return errors.New("available balance overflow")
+			return model.ErrBalanceOverflow
 		}
 
 		wallet.ReservedBalance -= amount

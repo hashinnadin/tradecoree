@@ -76,6 +76,11 @@ func main() {
 		})
 	})
 	protected.GET("/wallet/balance", walletHandler.GetWalletBalance)
+	protected.POST("/wallet/deposit", walletHandler.AddFunds)
+	protected.POST("/wallet/withdraw", walletHandler.WithdrawFunds)
+	protected.GET("/wallet/transactions", walletHandler.GetTransactionHistory)
+	protected.POST("/wallet/reserve", walletHandler.ReserveFunds)
+	protected.POST("/wallet/release", walletHandler.ReleaseFunds)
 
 	log.Println("API Gateway running on :8080")
 

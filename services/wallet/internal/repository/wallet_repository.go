@@ -155,13 +155,16 @@ func (r *WalletRepository) GetOrCreateWallet(
 	})
 
 	if err != nil {
-		// Another request may have created the wallet concurrently.
 		existingWallet, findErr := r.GetWalletByUserID(userID)
 		if findErr == nil {
 			return existingWallet, nil
 		}
 
-		return nil, fmt.Errorf("create wallet if missing: %w", err)
+		return nil, fmt.Errorf(
+			"create wallet if missing: %w (lookup after create failed: %v)",
+			err,
+			findErr,
+		)
 	}
 
 	return wallet, nil
