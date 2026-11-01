@@ -242,17 +242,48 @@ format defined in the current API Gateway handlers and protobuf
 definitions; they are not listed here because they should match the code
 exactly.
 
-12. Security notes / pending considerations
+12. Wallet gRPC mutual TLS
+
+The Wallet Service requires TLS client certificates on its gRPC listener.
+The API Gateway must present a client certificate, and the Wallet Service
+checks that the certificate is signed by its configured client CA and has
+the configured DNS identity.
+
+Configure the Wallet Service with:
+
+- Store Wallet Service settings in the repository-root `.env.wallet` file.
+
+- `WALLET_TLS_SERVER_CERT_FILE`: wallet server certificate PEM file.
+- `WALLET_TLS_SERVER_KEY_FILE`: wallet server private key PEM file.
+- `WALLET_TLS_CLIENT_CA_FILE`: CA PEM file trusted to issue gateway client
+  certificates.
+- `WALLET_TLS_CLIENT_DNS_NAME`: expected DNS SAN in the gateway client
+  certificate (for example, `api-gateway`).
+
+Configure the API Gateway with:
+
+- Store API Gateway settings in the repository-root `.env.api-gateway` file.
+
+- `WALLET_SERVICE_ADDR`: wallet gRPC address; defaults to
+  `localhost:50052`. In Kubernetes, use the wallet Service DNS name and
+  port.
+- `WALLET_TLS_CERT_FILE`: gateway client certificate PEM file.
+- `WALLET_TLS_KEY_FILE`: gateway client private key PEM file.
+- `WALLET_TLS_CA_FILE`: CA PEM file trusted to issue the wallet server
+  certificate.
+
+Keep private keys secret and provision these files securely. The wallet
+listener and gateway client fail to start if their required TLS settings
+are missing or invalid.
+
+13. Security notes / pending considerations
 
 The gateway should validate the access token before forwarding a
 user ID to the Wallet Service.
 
-The Wallet Service should not trust arbitrary user IDs from
-unauthenticated callers.
-
-Wallet gRPC caller authentication remains a separate security
-decision; network isolation alone should not be treated as
-authentication.
+The Wallet Service accepts user ID metadata only over an authenticated
+gateway mTLS connection. Keep its gRPC port private and restrict network
+access to the API Gateway as defense in depth.
 
 Do not log access tokens, refresh tokens, passwords, or other
 secrets.
@@ -261,7 +292,7 @@ Do not use floating-point arithmetic for precise financial amounts
 unless the implementation deliberately accounts for rounding. Prefer
 integer minor units or a decimal representation where appropriate.
 
-13. Current scope
+14. Current scope
 
 The Wallet Service currently focuses on virtual wallet operations:
 balance lookup, adding funds, withdrawing funds, transaction history,

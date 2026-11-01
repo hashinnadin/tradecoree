@@ -13,11 +13,12 @@ import (
 	"github.com/hashinnadin/TradeCore/services/wallet/migrations"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 func main() {
-	if err := godotenv.Load(); err != nil {
-		log.Println("No .env file loaded; checking system environment variables.")
+	if err := godotenv.Load(".env.wallet"); err != nil {
+		log.Println(".env.wallet file not found; checking system environment variables.")
 	}
 
 	log.Println("Starting TradeCore Wallet Service...")
@@ -55,12 +56,17 @@ func main() {
 		port = "50052"
 	}
 
+	tlsConfig, err := config.LoadGRPCServerTLS()
+	if err != nil {
+		log.Fatalf("Wallet gRPC TLS configuration failed: %v", err)
+	}
+
 	listener, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		log.Fatalf("Failed to listen on port %s: %v", port, err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConfig)))
 
 	walletv1.RegisterWalletServiceServer(grpcServer, walletHandler)
 

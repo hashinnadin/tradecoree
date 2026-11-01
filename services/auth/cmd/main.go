@@ -17,8 +17,8 @@ import (
 
 func main() {
 	// Load environment variables
-	if err := godotenv.Load(); err != nil {
-		log.Println(".env file not found; using environment variables")
+	if err := godotenv.Load(".env.auth"); err != nil {
+		log.Println(".env.auth file not found; using environment variables")
 	}
 
 	// Load JWT configuration

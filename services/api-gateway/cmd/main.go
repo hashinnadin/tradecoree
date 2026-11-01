@@ -12,8 +12,8 @@ import (
 )
 
 func main() {
-	if err := godotenv.Load(); err != nil {
-		log.Println(".env file not found; using environment variables")
+	if err := godotenv.Load(".env.api-gateway"); err != nil {
+		log.Println(".env.api-gateway file not found; using environment variables")
 	}
 
 	// Connect to Auth Service.

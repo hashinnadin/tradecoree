@@ -19,8 +19,8 @@ func ConnectTestDatabase() (*gorm.DB, error) {
 
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			if err := godotenv.Load(filepath.Join(dir, ".env")); err != nil {
-				return nil, fmt.Errorf("load project .env: %w", err)
+			if err := godotenv.Load(filepath.Join(dir, ".env.wallet")); err != nil {
+				return nil, fmt.Errorf("load wallet environment file: %w", err)
 			}
 			break
 		}

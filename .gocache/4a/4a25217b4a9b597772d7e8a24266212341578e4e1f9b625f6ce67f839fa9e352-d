@@ -1,0 +1,27 @@
+# test log
+getenv WALLET_TLS_SERVER_CERT_FILE
+getenv WALLET_TLS_SERVER_KEY_FILE
+getenv WALLET_TLS_CLIENT_CA_FILE
+getenv WALLET_TLS_CLIENT_DNS_NAME
+getenv WALLET_TLS_SERVER_CERT_FILE
+getenv WALLET_TLS_SERVER_KEY_FILE
+getenv WALLET_TLS_CLIENT_CA_FILE
+getenv WALLET_TLS_CLIENT_DNS_NAME
+getenv GOTMPDIR
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\ca.crt
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\wallet.crt
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\wallet.key
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\gateway.crt
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\gateway.key
+getenv WALLET_TLS_SERVER_CERT_FILE
+getenv WALLET_TLS_SERVER_KEY_FILE
+getenv WALLET_TLS_CLIENT_CA_FILE
+getenv WALLET_TLS_CLIENT_DNS_NAME
+getenv WALLET_TLS_SERVER_CERT_FILE
+getenv WALLET_TLS_SERVER_KEY_FILE
+getenv WALLET_TLS_CLIENT_CA_FILE
+getenv WALLET_TLS_CLIENT_DNS_NAME
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\wallet.crt
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\wallet.key
+open C:\Users\hashi\AppData\Local\Temp\TestLoadGRPCServerTLSRequiresExpectedClientIdentity1402940963\001\ca.crt
+open C:\Users\hashi\AppData\Local\Temp

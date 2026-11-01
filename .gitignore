@@ -15,4 +15,5 @@ Thumbs.db
 *.pem
 
 # Environment examples
+.env.*
 !.env.example
