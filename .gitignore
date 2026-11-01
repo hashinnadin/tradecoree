@@ -4,6 +4,7 @@ secrets
 *.exe
 *.test
 coverage.out
+.gocache/
 
 # IDE and OS files
 .vscode/
