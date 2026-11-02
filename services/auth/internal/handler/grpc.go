@@ -19,11 +19,13 @@ type AuthGRPCServer struct {
 	authService         *service.AuthService
 	refreshTokenService *service.RefreshTokenService
 	jwtManager          *service.JWTManager
+	googleClientID      string
 }
 
 func NewAuthGRPCServer(
 	db *gorm.DB,
 	jwtManager *service.JWTManager,
+	googleClientID string,
 ) *AuthGRPCServer {
 	userRepo := repository.NewUserRepository(db)
 	refreshTokenRepo := repository.NewRefreshTokenRepository(db)
@@ -41,7 +43,29 @@ func NewAuthGRPCServer(
 		authService:         authService,
 		refreshTokenService: refreshTokenService,
 		jwtManager:          jwtManager,
+		googleClientID:      googleClientID,
 	}
+}
+
+// GoogleLogin validates Google's signed ID token before issuing TradeCore tokens.
+func (s *AuthGRPCServer) GoogleLogin(ctx context.Context, req *authv1.GoogleLoginRequest) (*authv1.GoogleLoginResponse, error) {
+	if strings.TrimSpace(req.GetIdToken()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "Google ID token is required")
+	}
+	user, accessToken, refreshToken, err := s.authService.GoogleLogin(ctx, req.GetIdToken(), s.googleClientID, s.jwtManager)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidGoogleToken):
+			return nil, status.Error(codes.Unauthenticated, "invalid Google ID token")
+		case errors.Is(err, service.ErrGoogleAccountConflict):
+			return nil, status.Error(codes.AlreadyExists, "email already belongs to another account")
+		case errors.Is(err, service.ErrInactiveAccount):
+			return nil, status.Error(codes.PermissionDenied, "account is not active")
+		default:
+			return nil, status.Error(codes.Internal, "Google sign-in failed")
+		}
+	}
+	return &authv1.GoogleLoginResponse{UserId: user.ID.String(), Email: user.Email, AccessToken: accessToken, RefreshToken: refreshToken}, nil
 }
 
 // Register creates a new user account.
@@ -235,4 +259,3 @@ func (s *AuthGRPCServer) Logout(
 		Success: true,
 	}, nil
 }
-

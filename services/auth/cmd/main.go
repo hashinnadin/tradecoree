@@ -26,6 +26,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("JWT configuration failed: %v", err)
 	}
+	googleClientID := config.Load().GoogleClientID
+	if googleClientID == "" {
+		log.Fatal("GOOGLE_CLIENT_ID is required")
+	}
 
 	// Connect to PostgreSQL
 	dsn := "host=" + os.Getenv("AUTH_DB_HOST") +
@@ -45,6 +49,7 @@ func main() {
 	// Run database migration
 	if err := db.AutoMigrate(
 		&model.User{},
+		&model.GoogleIdentity{},
 		&model.RefreshToken{},
 	); err != nil {
 		log.Fatalf("Database migration failed: %v", err)
@@ -76,7 +81,7 @@ func main() {
 	// Initialize Auth gRPC handler
 	// JWT Manager will be connected in the next step.
 
-	authServer := handler.NewAuthGRPCServer(db, jwtManager)
+	authServer := handler.NewAuthGRPCServer(db, jwtManager, googleClientID)
 	authv1.RegisterAuthServiceServer(grpcServer, authServer)
 
 	log.Println("Auth Service listening on :50051")

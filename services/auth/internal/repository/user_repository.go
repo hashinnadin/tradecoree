@@ -71,3 +71,31 @@ func (r *UserRepository) Create(
 
 	return nil
 }
+
+// FindGoogleUserBySubject resolves a Google identity through its stable subject.
+func (r *UserRepository) FindGoogleUserBySubject(ctx context.Context, subject string) (*model.User, error) {
+	var identity model.GoogleIdentity
+	err := r.db.WithContext(ctx).Preload("User").Where("subject = ?", subject).First(&identity).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return nil, fmt.Errorf("find Google identity: %w", err)
+	}
+	return &identity.User, nil
+}
+
+// CreateGoogleUser creates the user and identity atomically. Unique constraints
+// on email and subject protect against concurrent duplicate sign-ins.
+func (r *UserRepository) CreateGoogleUser(ctx context.Context, user *model.User, subject string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(user).Error; err != nil {
+			return fmt.Errorf("create Google user: %w", err)
+		}
+		identity := &model.GoogleIdentity{UserID: user.ID, Subject: subject}
+		if err := tx.Create(identity).Error; err != nil {
+			return fmt.Errorf("create Google identity: %w", err)
+		}
+		return nil
+	})
+}

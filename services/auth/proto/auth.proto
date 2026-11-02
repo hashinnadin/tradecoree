@@ -11,6 +11,9 @@ service AuthService {
   // User login
   rpc Login(LoginRequest) returns (LoginResponse);
 
+  // Sign in or register using a verified Google ID token.
+  rpc GoogleLogin(GoogleLoginRequest) returns (GoogleLoginResponse);
+
   // Refresh access token using refresh token
   rpc RefreshToken(RefreshTokenRequest) returns (RefreshTokenResponse);
 
@@ -39,6 +42,17 @@ message LoginRequest {
 }
 
 message LoginResponse {
+  string user_id = 1;
+  string email = 2;
+  string access_token = 3;
+  string refresh_token = 4;
+}
+
+message GoogleLoginRequest {
+  string id_token = 1;
+}
+
+message GoogleLoginResponse {
   string user_id = 1;
   string email = 2;
   string access_token = 3;

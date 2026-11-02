@@ -96,6 +96,26 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	})
 }
 
+// GoogleLogin forwards the opaque ID token; Auth verifies it and never trusts
+// profile fields supplied separately by the browser.
+type googleLoginRequest struct {
+	IDToken string `json:"id_token" binding:"required"`
+}
+
+func (h *AuthHandler) GoogleLogin(c *gin.Context) {
+	var req googleLoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.WriteError(c, http.StatusBadRequest, "Google ID token is required")
+		return
+	}
+	result, err := h.authClient.GoogleLogin(c.Request.Context(), &authv1.GoogleLoginRequest{IdToken: req.IDToken})
+	if err != nil {
+		response.HandleGRPCError(c, "GoogleLogin", err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user_id": result.GetUserId(), "email": result.GetEmail(), "access_token": result.GetAccessToken(), "refresh_token": result.GetRefreshToken()})
+}
+
 // -------------------- REFRESH TOKEN --------------------
 
 type refreshRequest struct {

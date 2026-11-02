@@ -11,7 +11,7 @@ type User struct {
 	ID           uuid.UUID      `gorm:"type:uuid;primaryKey" json:"id"`
 	FullName     string         `gorm:"not null" json:"full_name"`
 	Email        string         `gorm:"uniqueIndex;not null" json:"email"`
-	PasswordHash string         `gorm:"not null" json:"-"`
+	PasswordHash *string        `json:"-"`
 	Status       string         `gorm:"not null;default:active" json:"status"`
 	CreatedAt    time.Time      `json:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at"`

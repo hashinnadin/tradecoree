@@ -13,15 +13,67 @@ import (
 )
 
 var (
-	ErrInvalidInput       = errors.New("invalid registration input")
-	ErrEmailExists        = errors.New("email already registered")
-	ErrInvalidCredentials = errors.New("invalid email or password")
-	ErrInactiveAccount    = errors.New("account is not active")
+	ErrInvalidInput          = errors.New("invalid registration input")
+	ErrEmailExists           = errors.New("email already registered")
+	ErrInvalidCredentials    = errors.New("invalid email or password")
+	ErrInactiveAccount       = errors.New("account is not active")
+	ErrGoogleAccountConflict = errors.New("email belongs to an account without this Google identity")
 )
 
 type AuthService struct {
 	users         *repository.UserRepository
 	refreshTokens *RefreshTokenService
+}
+
+// GoogleLogin verifies the token, resolves or creates the account by Google's
+// stable subject, and returns the same TradeCore token pair as password login.
+func (s *AuthService) GoogleLogin(ctx context.Context, rawToken, clientID string, jwtManager *JWTManager) (*model.User, string, string, error) {
+	identity, err := VerifyGoogleIDToken(ctx, rawToken, clientID)
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	user, err := s.users.FindGoogleUserBySubject(ctx, identity.Subject)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, "", "", fmt.Errorf("resolve Google account: %w", err)
+	}
+	if user == nil {
+		// Never link based on email alone. Linking requires a separate, authenticated flow.
+		_, findErr := s.users.FindByEmail(ctx, identity.Email)
+		if findErr == nil {
+			return nil, "", "", ErrGoogleAccountConflict
+		}
+		if !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			return nil, "", "", fmt.Errorf("check Google email: %w", findErr)
+		}
+		name := identity.FullName
+		if name == "" || len(name) > 100 {
+			name = identity.Email
+		}
+		user = &model.User{ID: uuid.New(), Email: identity.Email, FullName: name, PasswordHash: nil, Status: "active"}
+		if err := s.users.CreateGoogleUser(ctx, user, identity.Subject); err != nil {
+			// A simultaneous first sign-in may have inserted the same subject.
+			user, findErr = s.users.FindGoogleUserBySubject(ctx, identity.Subject)
+			if findErr != nil {
+				if byEmail, emailErr := s.users.FindByEmail(ctx, identity.Email); emailErr == nil && byEmail != nil {
+					return nil, "", "", ErrGoogleAccountConflict
+				}
+				return nil, "", "", fmt.Errorf("create Google account: %w", err)
+			}
+		}
+	}
+	if user.Status != "active" {
+		return nil, "", "", ErrInactiveAccount
+	}
+	accessToken, err := jwtManager.GenerateAccessToken(user.ID.String(), user.Email)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("generate access token: %w", err)
+	}
+	refreshToken, err := s.refreshTokens.Generate(ctx, user.ID)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("generate refresh token: %w", err)
+	}
+	return user, accessToken, refreshToken, nil
 }
 
 func NewAuthService(
@@ -80,7 +132,7 @@ func (s *AuthService) Register(
 		ID:           uuid.New(),
 		Email:        email,
 		FullName:     fullName,
-		PasswordHash: passwordHash,
+		PasswordHash: &passwordHash,
 		Status:       "active",
 	}
 
@@ -167,7 +219,10 @@ func (s *AuthService) Login(
 	}
 
 	// Verify password.
-	passwordValid, err := VerifyPassword(password, user.PasswordHash)
+	if user.PasswordHash == nil {
+		return nil, "", "", ErrInvalidCredentials
+	}
+	passwordValid, err := VerifyPassword(password, *user.PasswordHash)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("verify password: %w", err)
 	}
