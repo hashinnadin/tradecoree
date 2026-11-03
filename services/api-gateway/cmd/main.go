@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/client"
@@ -10,6 +12,7 @@ import (
 	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/middleware"
 	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/routes"
 	"github.com/joho/godotenv"
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -31,19 +34,34 @@ func main() {
 	}
 	defer walletConn.Close()
 
-	// Load JWT public key and initialize middleware.
+	// Use one Redis connection for both logout and protected-route checks.
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+	redisClient := redis.NewClient(&redis.Options{Addr: redisAddr, Password: os.Getenv("REDIS_PASSWORD")})
+	defer redisClient.Close()
+	redisCtx, redisCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer redisCancel()
+	if err := redisClient.Ping(redisCtx).Err(); err != nil {
+		log.Fatalf("Redis connection failed: %v", err)
+	}
+	blacklist := middleware.NewRedisBlacklist(redisClient)
+
+	// Load JWT public key and initialize shared token validation.
 	publicKeyPath := os.Getenv("JWT_PUBLIC_KEY_PATH")
 	if publicKeyPath == "" {
 		log.Fatal("JWT_PUBLIC_KEY_PATH is required")
 	}
 
-	jwtMiddleware, err := middleware.JWTAuthMiddleware(publicKeyPath)
+	accessTokens, err := middleware.NewAccessTokens(publicKeyPath, blacklist)
 	if err != nil {
-		log.Fatalf("Failed to initialize JWT middleware: %v", err)
+		log.Fatalf("Failed to initialize access token validation: %v", err)
 	}
+	jwtMiddleware := middleware.JWTAuthMiddleware(accessTokens)
 
 	// Initialize handlers.
-	authHandler := authhandler.NewAuthHandler(authClient)
+	authHandler := authhandler.NewAuthHandler(authClient, accessTokens)
 
 	walletHandler := authhandler.NewWalletHandler(walletClient)
 

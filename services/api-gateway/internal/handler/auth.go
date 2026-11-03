@@ -1,20 +1,24 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/middleware"
 	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/response"
 	authv1 "github.com/hashinnadin/TradeCore/services/auth/gen/auth/v1"
 )
 
 type AuthHandler struct {
-	authClient authv1.AuthServiceClient
+	authClient   authv1.AuthServiceClient
+	accessTokens *middleware.AccessTokens
 }
 
-func NewAuthHandler(client authv1.AuthServiceClient) *AuthHandler {
+func NewAuthHandler(client authv1.AuthServiceClient, accessTokens *middleware.AccessTokens) *AuthHandler {
 	return &AuthHandler{
-		authClient: client,
+		authClient:   client,
+		accessTokens: accessTokens,
 	}
 }
 
@@ -166,6 +170,19 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 			http.StatusBadRequest,
 			"Refresh token is required",
 		)
+		return
+	}
+	tokenString, err := middleware.BearerToken(c.GetHeader("Authorization"))
+	if err != nil {
+		response.WriteError(c, http.StatusUnauthorized, "A valid access token is required")
+		return
+	}
+	if err := h.accessTokens.Revoke(c.Request.Context(), tokenString); err != nil {
+		if errors.Is(err, middleware.ErrBlacklistUnavailable) {
+			response.WriteError(c, http.StatusServiceUnavailable, "Authentication service unavailable")
+			return
+		}
+		response.WriteError(c, http.StatusUnauthorized, "Invalid or expired access token")
 		return
 	}
 

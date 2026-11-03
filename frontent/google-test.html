@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>TradeCore Google Login Test</title>
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+    <h2>TradeCore Google Login Test</h2>
+
+    <div id="g_id_onload"
+         data-client_id="389197344108-eldg5vhfnvtf2nc5q95mfvmeoai0qm2p.apps.googleusercontent.com"
+         data-callback="handleCredentialResponse">
+    </div>
+
+    <div class="g_id_signin"
+         data-type="standard"
+         data-size="large">
+    </div>
+
+    <script>
+        function handleCredentialResponse(response) {
+            console.log("Google ID Token:", response.credential);
+            alert("Google login successful! Check browser console.");
+        }
+    </script>
+</body>
+</html>
