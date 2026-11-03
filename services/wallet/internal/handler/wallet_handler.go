@@ -160,7 +160,7 @@ func (h *WalletHandler) AddFunds(
 		)
 	}
 
-	wallet, err := h.walletService.AddFunds(
+	wallet, transactionID, err := h.walletService.AddFunds(
 		userID,
 		amount,
 		req.GetIdempotencyKey(),
@@ -170,6 +170,7 @@ func (h *WalletHandler) AddFunds(
 	}
 
 	return &walletv1.AddFundsResponse{
+		TransactionId:    transactionID.String(),
 		AvailableBalance: formatPaise(wallet.AvailableBalance),
 		ReservedBalance:  formatPaise(wallet.ReservedBalance),
 	}, nil
@@ -192,7 +193,7 @@ func (h *WalletHandler) WithdrawFunds(
 		)
 	}
 
-	wallet, err := h.walletService.WithdrawFunds(
+	wallet, transactionID, err := h.walletService.WithdrawFunds(
 		userID,
 		amount,
 		req.GetIdempotencyKey(),
@@ -202,6 +203,7 @@ func (h *WalletHandler) WithdrawFunds(
 	}
 
 	return &walletv1.WithdrawFundsResponse{
+		TransactionId:    transactionID.String(),
 		AvailableBalance: formatPaise(wallet.AvailableBalance),
 		ReservedBalance:  formatPaise(wallet.ReservedBalance),
 	}, nil

@@ -2,6 +2,7 @@ package service
 
 import (
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -81,7 +82,7 @@ func TestWithdrawFundsSuccess(t *testing.T) {
 	// Withdraw ₹200 from the initial ₹1,000 balance.
 	amount := int64(20000)
 
-	wallet, err := svc.WithdrawFunds(
+	wallet, transactionID, err := svc.WithdrawFunds(
 		userID,
 		amount,
 		"test-withdraw-success-"+uuid.NewString(),
@@ -124,6 +125,10 @@ func TestWithdrawFundsSuccess(t *testing.T) {
 	if count != 1 {
 		t.Errorf("expected 1 withdrawal transaction, got %d", count)
 	}
+	var transaction model.WalletTransaction
+	if err := db.First(&transaction, "id = ?", transactionID).Error; err != nil {
+		t.Fatalf("withdrawal transaction ID was not persisted: %v", err)
+	}
 }
 
 func TestWithdrawFundsInsufficientBalance(t *testing.T) {
@@ -131,7 +136,7 @@ func TestWithdrawFundsInsufficientBalance(t *testing.T) {
 
 	// Initial balance is ₹1,000.
 	// Attempt to withdraw ₹1,500.
-	_, err := svc.WithdrawFunds(
+	_, _, err := svc.WithdrawFunds(
 		userID,
 		150000,
 		"test-withdraw-insufficient-"+uuid.NewString(),
@@ -185,15 +190,18 @@ func TestWithdrawFundsIdempotency(t *testing.T) {
 	idempotencyKey := "test-withdraw-idempotency-" + uuid.NewString()
 
 	// First withdrawal: ₹200.
-	_, err := svc.WithdrawFunds(userID, 20000, idempotencyKey)
+	_, originalTransactionID, err := svc.WithdrawFunds(userID, 20000, idempotencyKey)
 	if err != nil {
 		t.Fatalf("first withdrawal failed: %v", err)
 	}
 
 	// Retry the exact same request.
-	_, err = svc.WithdrawFunds(userID, 20000, idempotencyKey)
+	_, retryTransactionID, err := svc.WithdrawFunds(userID, 20000, idempotencyKey)
 	if err != nil {
 		t.Fatalf("retry of the same withdrawal failed: %v", err)
+	}
+	if retryTransactionID != originalTransactionID {
+		t.Fatalf("retry transaction ID = %s, want %s", retryTransactionID, originalTransactionID)
 	}
 
 	// Verify the balance was reduced only once.
@@ -792,7 +800,7 @@ func TestAddFundsSuccess(t *testing.T) {
 	// Step 1: Add ₹500 to the wallet
 	idempotencyKey := "test-add-funds-" + uuid.NewString()
 
-	_, err := svc.AddFunds(
+	_, transactionID, err := svc.AddFunds(
 		userID,
 		50000,
 		idempotencyKey,
@@ -842,6 +850,10 @@ func TestAddFundsSuccess(t *testing.T) {
 	if count != 1 {
 		t.Errorf("expected 1 deposit transaction, got %d", count)
 	}
+	var transaction model.WalletTransaction
+	if err := db.First(&transaction, "id = ?", transactionID).Error; err != nil {
+		t.Fatalf("deposit transaction ID was not persisted: %v", err)
+	}
 }
 
 func TestAddFundsIdempotency(t *testing.T) {
@@ -851,15 +863,18 @@ func TestAddFundsIdempotency(t *testing.T) {
 	idempotencyKey := "test-add-funds-idempotency-" + uuid.NewString()
 
 	// Step 2: First deposit of ₹500
-	_, err := svc.AddFunds(userID, 50000, idempotencyKey)
+	_, originalTransactionID, err := svc.AddFunds(userID, 50000, idempotencyKey)
 	if err != nil {
 		t.Fatalf("first add funds failed: %v", err)
 	}
 
 	// Step 3: Retry the same request with the same key
-	_, err = svc.AddFunds(userID, 50000, idempotencyKey)
+	_, retryTransactionID, err := svc.AddFunds(userID, 50000, idempotencyKey)
 	if err != nil {
 		t.Fatalf("second add funds retry failed: %v", err)
+	}
+	if retryTransactionID != originalTransactionID {
+		t.Fatalf("retry transaction ID = %s, want %s", retryTransactionID, originalTransactionID)
 	}
 
 	// Step 4: Fetch wallet
@@ -903,7 +918,7 @@ func TestAddFundsInvalidAmount(t *testing.T) {
 	for _, amount := range invalidAmounts {
 		idempotencyKey := "test-add-funds-invalid-" + uuid.NewString()
 
-		_, err := svc.AddFunds(userID, amount, idempotencyKey)
+		_, _, err := svc.AddFunds(userID, amount, idempotencyKey)
 		if err == nil {
 			t.Errorf("expected error for invalid amount %d", amount)
 		}
@@ -946,13 +961,13 @@ func TestAddFundsWrongIdempotencyKey(t *testing.T) {
 	// Step 1: First request adds ₹500
 	idempotencyKey := "test-add-funds-wrong-key-" + uuid.NewString()
 
-	_, err := svc.AddFunds(userID, 50000, idempotencyKey)
+	_, _, err := svc.AddFunds(userID, 50000, idempotencyKey)
 	if err != nil {
 		t.Fatalf("first add funds failed: %v", err)
 	}
 
 	// Step 2: Same key, but a different amount: ₹700
-	_, err = svc.AddFunds(userID, 70000, idempotencyKey)
+	_, _, err = svc.AddFunds(userID, 70000, idempotencyKey)
 
 	// Step 3: The second request must be rejected
 	if err == nil {
@@ -1224,5 +1239,104 @@ func TestGetBalance_InvalidUserID(t *testing.T) {
 	_, err := svc.GetBalance(uuid.Nil)
 	if err == nil {
 		t.Fatal("expected error for invalid user ID, got nil")
+	}
+}
+
+func TestReserveFundsConcurrentSameIdempotencyKey(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	idempotencyKey := "test-concurrent-reserve-" + uuid.NewString()
+
+	const requests = 12
+	start := make(chan struct{})
+	errs := make(chan error, requests)
+	var wg sync.WaitGroup
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.ReserveFunds(userID, orderID, 15000, idempotencyKey)
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("identical concurrent reservation failed: %v", err)
+		}
+	}
+
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).First(&wallet).Error; err != nil {
+		t.Fatalf("fetch wallet: %v", err)
+	}
+	if wallet.AvailableBalance != 85000 || wallet.ReservedBalance != 15000 {
+		t.Fatalf("wallet balances = (%d available, %d reserved), want (85000, 15000)", wallet.AvailableBalance, wallet.ReservedBalance)
+	}
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).
+		Where("wallet_id = ? AND idempotency_key = ?", wallet.ID, idempotencyKey).
+		Count(&count).Error; err != nil {
+		t.Fatalf("count reservation transactions: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("reservation transaction count = %d, want 1", count)
+	}
+}
+
+func TestIdempotencyKeyIsScopedToWallet(t *testing.T) {
+	svc, db, firstUserID := setupWalletTest(t)
+	secondWallet := model.Wallet{UserID: uuid.New(), Currency: "INR", AvailableBalance: 100000}
+	if err := db.Create(&secondWallet).Error; err != nil {
+		t.Fatalf("create second wallet: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Where("wallet_id = ?", secondWallet.ID).Delete(&model.WalletTransaction{}).Error
+		_ = db.Where("id = ?", secondWallet.ID).Delete(&model.Wallet{}).Error
+	})
+
+	key := "same-key-different-wallets-" + uuid.NewString()
+	if _, _, err := svc.AddFunds(firstUserID, 1000, key); err != nil {
+		t.Fatalf("deposit to first wallet: %v", err)
+	}
+	if _, _, err := svc.AddFunds(secondWallet.UserID, 2000, key); err != nil {
+		t.Fatalf("same idempotency key on second wallet: %v", err)
+	}
+
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).Where("idempotency_key = ?", key).Count(&count).Error; err != nil {
+		t.Fatalf("count idempotency rows: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("transactions for shared key = %d, want 2", count)
+	}
+}
+
+func TestFailedReserveRollsBackWalletUpdate(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	// The DB column is varchar(100). This makes transaction insertion fail
+	// after the balance update, exercising rollback of the whole DB transaction.
+	key := strings.Repeat("x", 101)
+	_, err := svc.ReserveFunds(userID, uuid.New(), 10000, key)
+	if err == nil {
+		t.Fatal("expected overlong idempotency key to fail")
+	}
+
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).First(&wallet).Error; err != nil {
+		t.Fatalf("fetch wallet: %v", err)
+	}
+	if wallet.AvailableBalance != 100000 || wallet.ReservedBalance != 0 {
+		t.Fatalf("failed reserve partially changed balances: available=%d reserved=%d", wallet.AvailableBalance, wallet.ReservedBalance)
+	}
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).Where("wallet_id = ? AND type = ?", wallet.ID, model.TransactionReserve).Count(&count).Error; err != nil {
+		t.Fatalf("count reserve transactions: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("failed reserve created %d transaction rows, want 0", count)
 	}
 }

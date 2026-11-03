@@ -1,11 +1,20 @@
 package handler
 
 import (
+	"context"
+	"os"
 	"testing"
 
+	"github.com/google/uuid"
+	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/model"
+	"github.com/hashinnadin/TradeCore/services/wallet/internal/repository"
+	"github.com/hashinnadin/TradeCore/services/wallet/internal/service"
+	wallettesting "github.com/hashinnadin/TradeCore/services/wallet/internal/testing"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"gorm.io/gorm"
 )
 
 func TestToGRPCError(t *testing.T) {
@@ -37,3 +46,68 @@ func TestToGRPCError(t *testing.T) {
 type errUnknownWalletFailure struct{}
 
 func (errUnknownWalletFailure) Error() string { return "database unavailable" }
+
+func setupWalletHandlerTest(t *testing.T) (*WalletHandler, *gorm.DB, uuid.UUID) {
+	t.Helper()
+	db, err := wallettesting.ConnectTestDatabase()
+	if err != nil {
+		t.Fatalf("connect wallet test database: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get SQL database: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if os.Getenv("WALLET_TEST_DB_NAME") != "tradecore_wallet_test" {
+		t.Fatal("unsafe test database configuration")
+	}
+	userID := uuid.New()
+	wallet := &model.Wallet{UserID: userID, Currency: "INR", AvailableBalance: 100000}
+	if err := db.Create(wallet).Error; err != nil {
+		t.Fatalf("create test wallet: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Where("wallet_id = ?", wallet.ID).Delete(&model.WalletTransaction{}).Error
+		_ = db.Where("id = ?", wallet.ID).Delete(&model.Wallet{}).Error
+	})
+	walletService := service.NewWalletService(db, repository.NewWalletRepository(db), repository.NewTransactionRepository(db))
+	return NewWalletHandler(walletService), db, userID
+}
+
+func walletContextForUser(userID uuid.UUID) context.Context {
+	return metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", userID.String()))
+}
+
+func TestAddFundsReturnsTransactionID(t *testing.T) {
+	handler, db, userID := setupWalletHandlerTest(t)
+	response, err := handler.AddFunds(walletContextForUser(userID), &walletv1.AddFundsRequest{
+		Amount: "12.34", IdempotencyKey: "grpc-deposit-" + uuid.NewString(),
+	})
+	if err != nil {
+		t.Fatalf("AddFunds returned error: %v", err)
+	}
+	if response.GetTransactionId() == "" {
+		t.Fatal("AddFunds returned an empty transaction ID")
+	}
+	var transaction model.WalletTransaction
+	if err := db.First(&transaction, "id = ?", response.GetTransactionId()).Error; err != nil {
+		t.Fatalf("response transaction ID not found in database: %v", err)
+	}
+}
+
+func TestWithdrawFundsReturnsTransactionID(t *testing.T) {
+	handler, db, userID := setupWalletHandlerTest(t)
+	response, err := handler.WithdrawFunds(walletContextForUser(userID), &walletv1.WithdrawFundsRequest{
+		Amount: "12.34", IdempotencyKey: "grpc-withdraw-" + uuid.NewString(),
+	})
+	if err != nil {
+		t.Fatalf("WithdrawFunds returned error: %v", err)
+	}
+	if response.GetTransactionId() == "" {
+		t.Fatal("WithdrawFunds returned an empty transaction ID")
+	}
+	var transaction model.WalletTransaction
+	if err := db.First(&transaction, "id = ?", response.GetTransactionId()).Error; err != nil {
+		t.Fatalf("response transaction ID not found in database: %v", err)
+	}
+}

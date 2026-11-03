@@ -26,11 +26,11 @@ const (
 
 type WalletTransaction struct {
 	ID             uuid.UUID         `gorm:"type:uuid;primaryKey"`
-	WalletID       uuid.UUID         `gorm:"type:uuid;not null;index"`
+	WalletID       uuid.UUID         `gorm:"type:uuid;not null;index;uniqueIndex:idx_wallet_transactions_wallet_idempotency"`
 	Type           TransactionType   `gorm:"type:varchar(20);not null"`
 	Amount         int64             `gorm:"not null"`
 	Status         TransactionStatus `gorm:"type:varchar(20);not null"`
-	IdempotencyKey string            `gorm:"type:varchar(100);not null;uniqueIndex"`
+	IdempotencyKey string            `gorm:"type:varchar(100);not null;uniqueIndex:idx_wallet_transactions_wallet_idempotency"`
 	OrderID        *uuid.UUID        `gorm:"type:uuid;index"`
 	CreatedAt      time.Time
 	UpdatedAt      time.Time

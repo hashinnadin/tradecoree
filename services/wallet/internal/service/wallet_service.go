@@ -77,20 +77,21 @@ func (s *WalletService) AddFunds(
 	userID uuid.UUID,
 	amount int64,
 	idempotencyKey string,
-) (*model.Wallet, error) {
+) (*model.Wallet, uuid.UUID, error) {
 	if userID == uuid.Nil {
-		return nil, model.ErrUserIDRequired
+		return nil, uuid.Nil, model.ErrUserIDRequired
 	}
 
 	if amount <= 0 {
-		return nil, model.ErrInvalidAmount
+		return nil, uuid.Nil, model.ErrInvalidAmount
 	}
 
 	if idempotencyKey == "" {
-		return nil, model.ErrIdempotencyKeyRequired
+		return nil, uuid.Nil, model.ErrIdempotencyKeyRequired
 	}
 
 	var wallet model.Wallet
+	var transactionID uuid.UUID
 
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 
@@ -108,7 +109,7 @@ func (s *WalletService) AddFunds(
 
 		// Check idempotency while holding the wallet lock.
 		var existing model.WalletTransaction
-		err = tx.Where("idempotency_key = ?", idempotencyKey).
+		err = tx.Where("wallet_id = ? AND idempotency_key = ?", wallet.ID, idempotencyKey).
 			First(&existing).Error
 
 		if err == nil {
@@ -118,6 +119,7 @@ func (s *WalletService) AddFunds(
 				return model.ErrIdempotencyKeyConflict
 			}
 
+			transactionID = existing.ID
 			return nil
 		}
 
@@ -153,16 +155,17 @@ func (s *WalletService) AddFunds(
 		if err := tx.Create(&transaction).Error; err != nil {
 			return err
 		}
+		transactionID = transaction.ID
 
 		// Keep the returned wallet in sync with the database.
 		return tx.First(&wallet, "id = ?", wallet.ID).Error
 	})
 
 	if err != nil {
-		return nil, fmt.Errorf("add virtual funds: %w", err)
+		return nil, uuid.Nil, fmt.Errorf("add virtual funds: %w", err)
 	}
 
-	return &wallet, nil
+	return &wallet, transactionID, nil
 }
 
 // WithdrawFunds withdraws virtual funds from the wallet.
@@ -170,20 +173,21 @@ func (s *WalletService) WithdrawFunds(
 	userID uuid.UUID,
 	amount int64,
 	idempotencyKey string,
-) (*model.Wallet, error) {
+) (*model.Wallet, uuid.UUID, error) {
 	if userID == uuid.Nil {
-		return nil, model.ErrUserIDRequired
+		return nil, uuid.Nil, model.ErrUserIDRequired
 	}
 
 	if amount <= 0 {
-		return nil, model.ErrInvalidAmount
+		return nil, uuid.Nil, model.ErrInvalidAmount
 	}
 
 	if idempotencyKey == "" {
-		return nil, model.ErrIdempotencyKeyRequired
+		return nil, uuid.Nil, model.ErrIdempotencyKeyRequired
 	}
 
 	var wallet model.Wallet
+	var transactionID uuid.UUID
 
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		// Lock the wallet row to prevent concurrent balance updates.
@@ -200,7 +204,7 @@ func (s *WalletService) WithdrawFunds(
 
 		// Check whether this request was already processed.
 		var existing model.WalletTransaction
-		err = tx.Where("idempotency_key = ?", idempotencyKey).
+		err = tx.Where("wallet_id = ? AND idempotency_key = ?", wallet.ID, idempotencyKey).
 			First(&existing).Error
 
 		if err == nil {
@@ -210,6 +214,7 @@ func (s *WalletService) WithdrawFunds(
 				return model.ErrIdempotencyKeyConflict
 			}
 
+			transactionID = existing.ID
 			return nil
 		}
 
@@ -243,15 +248,16 @@ func (s *WalletService) WithdrawFunds(
 		if err := tx.Create(&transaction).Error; err != nil {
 			return err
 		}
+		transactionID = transaction.ID
 
 		return tx.First(&wallet, "id = ?", wallet.ID).Error
 	})
 
 	if err != nil {
-		return nil, fmt.Errorf("withdraw virtual funds: %w", err)
+		return nil, uuid.Nil, fmt.Errorf("withdraw virtual funds: %w", err)
 	}
 
-	return &wallet, nil
+	return &wallet, transactionID, nil
 }
 
 // GetTransactionHistory returns a user's wallet transaction history.
@@ -298,44 +304,33 @@ func (s *WalletService) ReserveFunds(
 	var wallet model.Wallet
 
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		var existing model.WalletTransaction
-
-		err := tx.Where("idempotency_key = ?", idempotencyKey).
-			First(&existing).Error
-
-		if err == nil {
-			// Verify the request matches the original transaction.
-			if existing.Type != model.TransactionReserve ||
-				existing.OrderID == nil ||
-				*existing.OrderID != orderID ||
-				existing.Amount != amount {
-				return model.ErrIdempotencyKeyConflict
-			}
-
-			// Verify that the transaction belongs to this user's wallet.
-			err := tx.Where(
-				"id = ? AND user_id = ?",
-				existing.WalletID,
-				userID,
-			).First(&wallet).Error
-
-			if err != nil {
-				return model.ErrIdempotencyKeyConflict
-			}
-
-			return nil
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-
-		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		// Serialize reservations for this wallet before checking idempotency.
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("user_id = ?", userID).
 			First(&wallet).Error
 
 		if err != nil {
 			return err
 		}
+
+		// Recheck only after the wallet lock, so concurrent retries observe
+		// the transaction committed by the first request.
+		var existing model.WalletTransaction
+		err = tx.Where("wallet_id = ? AND idempotency_key = ?", wallet.ID, idempotencyKey).
+			First(&existing).Error
+		if err == nil {
+			if existing.Type != model.TransactionReserve ||
+				existing.OrderID == nil ||
+				*existing.OrderID != orderID ||
+				existing.Amount != amount {
+				return model.ErrIdempotencyKeyConflict
+			}
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
 		if wallet.AvailableBalance < amount {
 			return model.ErrInsufficientBalance
 		}
@@ -401,7 +396,7 @@ func (s *WalletService) ReleaseFunds(
 
 		// A retry with the same key must not release funds twice.
 		var existing model.WalletTransaction
-		err = tx.Where("idempotency_key = ?", idempotencyKey).
+		err = tx.Where("wallet_id = ? AND idempotency_key = ?", wallet.ID, idempotencyKey).
 			First(&existing).Error
 
 		if err == nil {
