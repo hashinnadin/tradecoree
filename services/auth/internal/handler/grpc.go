@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	authv1 "github.com/hashinnadin/TradeCore/services/auth/gen/auth/v1"
-	"github.com/hashinnadin/TradeCore/services/auth/internal/repository"
+	"github.com/hashinnadin/TradeCore/services/auth/internal/model"
 	"github.com/hashinnadin/TradeCore/services/auth/internal/service"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"gorm.io/gorm"
 )
 
 type AuthGRPCServer struct {
@@ -23,27 +25,68 @@ type AuthGRPCServer struct {
 }
 
 func NewAuthGRPCServer(
-	db *gorm.DB,
+	authService *service.AuthService,
+	refreshTokenService *service.RefreshTokenService,
 	jwtManager *service.JWTManager,
 	googleClientID string,
 ) *AuthGRPCServer {
-	userRepo := repository.NewUserRepository(db)
-	refreshTokenRepo := repository.NewRefreshTokenRepository(db)
-
-	refreshTokenService := service.NewRefreshTokenService(
-		refreshTokenRepo,
-	)
-
-	authService := service.NewAuthService(
-		userRepo,
-		refreshTokenService,
-	)
-
 	return &AuthGRPCServer{
 		authService:         authService,
 		refreshTokenService: refreshTokenService,
 		jwtManager:          jwtManager,
 		googleClientID:      googleClientID,
+	}
+}
+
+func authenticatedUserID(ctx context.Context, jwtManager *service.JWTManager) (string, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return "", status.Error(codes.Unauthenticated, "missing authentication metadata")
+	}
+	values := md.Get("authorization")
+	if len(values) == 0 {
+		return "", status.Error(codes.Unauthenticated, "missing access token")
+	}
+	parts := strings.SplitN(strings.TrimSpace(values[0]), " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || strings.TrimSpace(parts[1]) == "" {
+		return "", status.Error(codes.Unauthenticated, "invalid access token")
+	}
+	claims, err := jwtManager.VerifyAccessToken(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return "", status.Error(codes.Unauthenticated, "invalid access token")
+	}
+	userID := claims.Subject
+	if _, err := uuid.Parse(userID); err != nil {
+		return "", status.Error(codes.Unauthenticated, "invalid user identity")
+	}
+	return userID, nil
+}
+
+func toProfileResponse(user *model.User) *authv1.GetProfileResponse {
+	return &authv1.GetProfileResponse{
+		UserId:    user.ID.String(),
+		Email:     user.Email,
+		FullName:  user.FullName,
+		Status:    user.Status,
+		CreatedAt: user.CreatedAt.UTC().Format(time.RFC3339Nano),
+		UpdatedAt: user.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func profileError(err error) error {
+	switch {
+	case errors.Is(err, service.ErrInvalidInput):
+		return status.Error(codes.InvalidArgument, "invalid profile or password input")
+	case errors.Is(err, service.ErrInvalidCurrentPassword), errors.Is(err, service.ErrInvalidCredentials):
+		return status.Error(codes.Unauthenticated, "current password is incorrect")
+	case errors.Is(err, service.ErrPasswordNotSet):
+		return status.Error(codes.FailedPrecondition, "password authentication is not enabled for this account")
+	case errors.Is(err, service.ErrInactiveAccount):
+		return status.Error(codes.PermissionDenied, "account is not active")
+	case errors.Is(err, service.ErrUserNotFound):
+		return status.Error(codes.NotFound, "user not found")
+	default:
+		return status.Error(codes.Internal, "account operation failed")
 	}
 }
 
@@ -258,4 +301,48 @@ func (s *AuthGRPCServer) Logout(
 	return &authv1.LogoutResponse{
 		Success: true,
 	}, nil
+}
+
+func (s *AuthGRPCServer) GetProfile(
+	ctx context.Context,
+	_ *authv1.GetProfileRequest,
+) (*authv1.GetProfileResponse, error) {
+	userID, err := authenticatedUserID(ctx, s.jwtManager)
+	if err != nil {
+		return nil, err
+	}
+	user, err := s.authService.GetProfile(ctx, userID)
+	if err != nil {
+		return nil, profileError(err)
+	}
+	return toProfileResponse(user), nil
+}
+
+func (s *AuthGRPCServer) UpdateProfile(
+	ctx context.Context,
+	req *authv1.UpdateProfileRequest,
+) (*authv1.GetProfileResponse, error) {
+	userID, err := authenticatedUserID(ctx, s.jwtManager)
+	if err != nil {
+		return nil, err
+	}
+	user, err := s.authService.UpdateProfile(ctx, userID, req.GetFullName())
+	if err != nil {
+		return nil, profileError(err)
+	}
+	return toProfileResponse(user), nil
+}
+
+func (s *AuthGRPCServer) ChangePassword(
+	ctx context.Context,
+	req *authv1.ChangePasswordRequest,
+) (*authv1.ChangePasswordResponse, error) {
+	userID, err := authenticatedUserID(ctx, s.jwtManager)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.authService.ChangePassword(ctx, userID, req.GetCurrentPassword(), req.GetNewPassword()); err != nil {
+		return nil, profileError(err)
+	}
+	return &authv1.ChangePasswordResponse{Success: true}, nil
 }

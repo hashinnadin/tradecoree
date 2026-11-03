@@ -19,6 +19,11 @@ service AuthService {
 
   // Logout and revoke refresh token
   rpc Logout(LogoutRequest) returns (LogoutResponse);
+
+  // Profile and password management for the authenticated user.
+  rpc GetProfile(GetProfileRequest) returns (GetProfileResponse);
+  rpc UpdateProfile(UpdateProfileRequest) returns (GetProfileResponse);
+  rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
 }
 
 // Registration
@@ -77,5 +82,29 @@ message LogoutRequest {
 }
 
 message LogoutResponse {
+  bool success = 1;
+}
+
+message GetProfileRequest {}
+
+message GetProfileResponse {
+  string user_id = 1;
+  string email = 2;
+  string full_name = 3;
+  string status = 4;
+  string created_at = 5;
+  string updated_at = 6;
+}
+
+message UpdateProfileRequest {
+  string full_name = 1;
+}
+
+message ChangePasswordRequest {
+  string current_password = 1;
+  string new_password = 2;
+}
+
+message ChangePasswordResponse {
   bool success = 1;
 }

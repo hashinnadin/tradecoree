@@ -25,6 +25,9 @@ func SetupRoutes(r *gin.Engine, authHandler *authhandler.AuthHandler, walletHand
 	// Protected routes.
 	protected := r.Group("/api/v1")
 	protected.Use(jwtMiddleware)
+	protected.GET("/auth/profile", authHandler.GetProfile)
+	protected.PUT("/auth/profile", authHandler.UpdateProfile)
+	protected.POST("/auth/change-password", authHandler.ChangePassword)
 
 	protected.GET("/protected", func(c *gin.Context) {
 		userID, _ := c.Get("user_id")

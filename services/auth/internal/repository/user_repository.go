@@ -61,6 +61,46 @@ func (r *UserRepository) FindByID(
 
 	return &user, nil
 }
+
+// UpdateProfile changes user-editable profile fields without touching
+// credentials or account status.
+func (r *UserRepository) UpdateProfile(
+	ctx context.Context,
+	userID string,
+	fullName string,
+) (*model.User, error) {
+	result := r.db.WithContext(ctx).
+		Model(&model.User{}).
+		Where("id = ?", userID).
+		Update("full_name", fullName)
+	if result.Error != nil {
+		return nil, fmt.Errorf("update user profile: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return r.FindByID(ctx, userID)
+}
+
+// UpdatePassword stores an already-hashed password. Hashing and validation
+// belong to the service layer.
+func (r *UserRepository) UpdatePassword(
+	ctx context.Context,
+	userID string,
+	passwordHash string,
+) error {
+	result := r.db.WithContext(ctx).
+		Model(&model.User{}).
+		Where("id = ?", userID).
+		Update("password_hash", passwordHash)
+	if result.Error != nil {
+		return fmt.Errorf("update user password: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
 func (r *UserRepository) Create(
 	ctx context.Context,
 	user *model.User,

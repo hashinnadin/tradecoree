@@ -81,7 +81,11 @@ func main() {
 	// Initialize Auth gRPC handler
 	// JWT Manager will be connected in the next step.
 
-	authServer := handler.NewAuthGRPCServer(db, jwtManager, googleClientID)
+	userRepository := repository.NewUserRepository(db)
+	refreshTokenRepository := repository.NewRefreshTokenRepository(db)
+	refreshTokenService := service.NewRefreshTokenService(refreshTokenRepository)
+	authService := service.NewAuthService(userRepository, refreshTokenService)
+	authServer := handler.NewAuthGRPCServer(authService, refreshTokenService, jwtManager, googleClientID)
 	authv1.RegisterAuthServiceServer(grpcServer, authServer)
 
 	log.Println("Auth Service listening on :50051")

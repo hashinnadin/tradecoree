@@ -1,13 +1,16 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/middleware"
 	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/response"
 	authv1 "github.com/hashinnadin/TradeCore/services/auth/gen/auth/v1"
+	"google.golang.org/grpc/metadata"
 )
 
 type AuthHandler struct {
@@ -200,4 +203,93 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": result.GetSuccess(),
 	})
+}
+
+func authRPCContext(c *gin.Context) (context.Context, context.CancelFunc, bool) {
+	if _, ok := getAuthenticatedUserID(c); !ok {
+		return nil, nil, false
+	}
+	token, err := middleware.BearerToken(c.GetHeader("Authorization"))
+	if err != nil {
+		response.WriteError(c, http.StatusUnauthorized, "A valid access token is required")
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+	return ctx, cancel, true
+}
+
+func profileJSON(profile *authv1.GetProfileResponse) gin.H {
+	return gin.H{
+		"user_id":    profile.GetUserId(),
+		"email":      profile.GetEmail(),
+		"full_name":  profile.GetFullName(),
+		"status":     profile.GetStatus(),
+		"created_at": profile.GetCreatedAt(),
+		"updated_at": profile.GetUpdatedAt(),
+	}
+}
+
+func (h *AuthHandler) GetProfile(c *gin.Context) {
+	ctx, cancel, ok := authRPCContext(c)
+	if !ok {
+		return
+	}
+	defer cancel()
+	profile, err := h.authClient.GetProfile(ctx, &authv1.GetProfileRequest{})
+	if err != nil {
+		response.HandleGRPCError(c, "GetProfile", err)
+		return
+	}
+	c.JSON(http.StatusOK, profileJSON(profile))
+}
+
+type updateProfileRequest struct {
+	FullName string `json:"full_name" binding:"required,min=1,max=100"`
+}
+
+func (h *AuthHandler) UpdateProfile(c *gin.Context) {
+	var req updateProfileRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.WriteError(c, http.StatusBadRequest, "full_name is required and must be at most 100 characters")
+		return
+	}
+	ctx, cancel, ok := authRPCContext(c)
+	if !ok {
+		return
+	}
+	defer cancel()
+	profile, err := h.authClient.UpdateProfile(ctx, &authv1.UpdateProfileRequest{FullName: req.FullName})
+	if err != nil {
+		response.HandleGRPCError(c, "UpdateProfile", err)
+		return
+	}
+	c.JSON(http.StatusOK, profileJSON(profile))
+}
+
+type changePasswordRequest struct {
+	CurrentPassword string `json:"current_password" binding:"required"`
+	NewPassword     string `json:"new_password" binding:"required,min=10,max=72"`
+}
+
+func (h *AuthHandler) ChangePassword(c *gin.Context) {
+	var req changePasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.WriteError(c, http.StatusBadRequest, "current_password and a 10-72 character new_password are required")
+		return
+	}
+	ctx, cancel, ok := authRPCContext(c)
+	if !ok {
+		return
+	}
+	defer cancel()
+	result, err := h.authClient.ChangePassword(ctx, &authv1.ChangePasswordRequest{
+		CurrentPassword: req.CurrentPassword,
+		NewPassword:     req.NewPassword,
+	})
+	if err != nil {
+		response.HandleGRPCError(c, "ChangePassword", err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": result.GetSuccess()})
 }

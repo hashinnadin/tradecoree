@@ -8,21 +8,39 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/auth/internal/model"
-	"github.com/hashinnadin/TradeCore/services/auth/internal/repository"
 	"gorm.io/gorm"
 )
 
 var (
-	ErrInvalidInput          = errors.New("invalid registration input")
-	ErrEmailExists           = errors.New("email already registered")
-	ErrInvalidCredentials    = errors.New("invalid email or password")
-	ErrInactiveAccount       = errors.New("account is not active")
-	ErrGoogleAccountConflict = errors.New("email belongs to an account without this Google identity")
+	ErrInvalidInput           = errors.New("invalid registration input")
+	ErrEmailExists            = errors.New("email already registered")
+	ErrInvalidCredentials     = errors.New("invalid email or password")
+	ErrInactiveAccount        = errors.New("account is not active")
+	ErrGoogleAccountConflict  = errors.New("email belongs to an account without this Google identity")
+	ErrInvalidCurrentPassword = errors.New("current password is incorrect")
+	ErrPasswordNotSet         = errors.New("password authentication is not enabled for this account")
+	ErrUserNotFound           = errors.New("user not found")
 )
 
+// UserStore is the persistence boundary used by AuthService. The concrete
+// GORM repository is provided by the application composition root.
+type UserStore interface {
+	FindByEmail(context.Context, string) (*model.User, error)
+	FindByID(context.Context, string) (*model.User, error)
+	Create(context.Context, *model.User) error
+	FindGoogleUserBySubject(context.Context, string) (*model.User, error)
+	CreateGoogleUser(context.Context, *model.User, string) error
+	UpdateProfile(context.Context, string, string) (*model.User, error)
+	UpdatePassword(context.Context, string, string) error
+}
+
+type RefreshTokenIssuer interface {
+	Generate(context.Context, uuid.UUID) (string, error)
+}
+
 type AuthService struct {
-	users         *repository.UserRepository
-	refreshTokens *RefreshTokenService
+	users         UserStore
+	refreshTokens RefreshTokenIssuer
 }
 
 // GoogleLogin verifies the token, resolves or creates the account by Google's
@@ -77,13 +95,90 @@ func (s *AuthService) GoogleLogin(ctx context.Context, rawToken, clientID string
 }
 
 func NewAuthService(
-	users *repository.UserRepository,
-	refreshTokens *RefreshTokenService,
+	users UserStore,
+	refreshTokens RefreshTokenIssuer,
 ) *AuthService {
 	return &AuthService{
 		users:         users,
 		refreshTokens: refreshTokens,
 	}
+}
+
+// GetProfile returns public account fields for the authenticated user.
+func (s *AuthService) GetProfile(ctx context.Context, userID string) (*model.User, error) {
+	userID = strings.TrimSpace(userID)
+	if _, err := uuid.Parse(userID); err != nil {
+		return nil, ErrInvalidInput
+	}
+	user, err := s.users.FindByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrUserNotFound
+		}
+		return nil, fmt.Errorf("get profile: %w", err)
+	}
+	return user, nil
+}
+
+// UpdateProfile updates the user's display name. Email remains the verified
+// account identifier until an email verification flow is available.
+func (s *AuthService) UpdateProfile(ctx context.Context, userID, fullName string) (*model.User, error) {
+	userID = strings.TrimSpace(userID)
+	fullName = strings.TrimSpace(fullName)
+	if _, err := uuid.Parse(userID); err != nil || fullName == "" || len(fullName) > 100 {
+		return nil, ErrInvalidInput
+	}
+	user, err := s.users.UpdateProfile(ctx, userID, fullName)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrUserNotFound
+		}
+		return nil, fmt.Errorf("update profile: %w", err)
+	}
+	return user, nil
+}
+
+// ChangePassword verifies the current credential and stores a new Argon2id
+// hash. Google-only accounts have no local password to change.
+func (s *AuthService) ChangePassword(ctx context.Context, userID, currentPassword, newPassword string) error {
+	userID = strings.TrimSpace(userID)
+	if _, err := uuid.Parse(userID); err != nil || currentPassword == "" || len(newPassword) < 10 || len(newPassword) > 72 {
+		return ErrInvalidInput
+	}
+	if currentPassword == newPassword {
+		return ErrInvalidInput
+	}
+	user, err := s.users.FindByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrUserNotFound
+		}
+		return fmt.Errorf("find user for password change: %w", err)
+	}
+	if user.Status != "active" {
+		return ErrInactiveAccount
+	}
+	if user.PasswordHash == nil {
+		return ErrPasswordNotSet
+	}
+	valid, err := VerifyPassword(currentPassword, *user.PasswordHash)
+	if err != nil {
+		return fmt.Errorf("verify current password: %w", err)
+	}
+	if !valid {
+		return ErrInvalidCurrentPassword
+	}
+	newHash, err := HashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("hash new password: %w", err)
+	}
+	if err := s.users.UpdatePassword(ctx, userID, newHash); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrUserNotFound
+		}
+		return fmt.Errorf("change password: %w", err)
+	}
+	return nil
 }
 
 // Register creates a new user account.
