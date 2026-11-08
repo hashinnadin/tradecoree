@@ -1,0 +1,168 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+
+	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
+	"gorm.io/gorm"
+)
+
+var (
+	ErrInvalidOrderInput   = errors.New("invalid order input")
+	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different order")
+)
+
+var (
+	validSymbolPattern         = regexp.MustCompile(`^[A-Z0-9][A-Z0-9.&-]{0,19}$`)
+	validIdempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,100}$`)
+)
+
+type OrderStore interface {
+	CreateOrder(context.Context, *model.Order) error
+	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
+}
+
+type OrderService struct {
+	orders OrderStore
+}
+
+func NewOrderService(orders OrderStore) *OrderService {
+	return &OrderService{orders: orders}
+}
+
+type CreateOrderRequest struct {
+	UserID          uuid.UUID
+	IdempotencyKey  string
+	Symbol          string
+	Side            model.OrderSide
+	Type            model.OrderType
+	Quantity        int64
+	LimitPricePaise *int64
+}
+
+// CreateOrder validates the request, applies user-scoped idempotency, and
+// persists a new order in the PENDING state.
+func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderRequest) (*model.Order, error) {
+	if err := validateCreateOrderRequest(request); err != nil {
+		return nil, err
+	}
+
+	requestHash, err := hashCreateOrderRequest(request)
+	if err != nil {
+		return nil, fmt.Errorf("hash create order request: %w", err)
+	}
+
+	existing, err := s.orders.GetOrderByIdempotencyKey(ctx, request.UserID, request.IdempotencyKey)
+	if err == nil {
+		return resolveIdempotentOrder(existing, requestHash)
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("check order idempotency key: %w", err)
+	}
+
+	order := &model.Order{
+		UserID:                request.UserID,
+		IdempotencyKey:        request.IdempotencyKey,
+		RequestHash:           requestHash,
+		Symbol:                request.Symbol,
+		Side:                  request.Side,
+		Type:                  request.Type,
+		Status:                model.OrderStatusPending,
+		Quantity:              request.Quantity,
+		FilledQuantity:        0,
+		LimitPricePaise:       request.LimitPricePaise,
+		AverageFillPricePaise: nil,
+		ReservedCashPaise:     0,
+		ReservedQuantity:      0,
+		RejectCode:            nil,
+		Version:               1,
+	}
+
+	if err := s.orders.CreateOrder(ctx, order); err != nil {
+		if errors.Is(err, repository.ErrDuplicateOrderIdempotencyKey) {
+			// A concurrent request may have inserted the same key after the first
+			// lookup. Read the winner and apply the same-request/conflict rule.
+			existing, lookupErr := s.orders.GetOrderByIdempotencyKey(ctx, request.UserID, request.IdempotencyKey)
+			if lookupErr != nil {
+				return nil, fmt.Errorf("resolve concurrent order request: %w", lookupErr)
+			}
+			return resolveIdempotentOrder(existing, requestHash)
+		}
+		return nil, fmt.Errorf("create order: %w", err)
+	}
+
+	return order, nil
+}
+
+func validateCreateOrderRequest(request CreateOrderRequest) error {
+	if request.UserID == uuid.Nil {
+		return fmt.Errorf("%w: valid user ID is required", ErrInvalidOrderInput)
+	}
+	if !validSymbolPattern.MatchString(request.Symbol) {
+		return fmt.Errorf("%w: symbol must be 1-20 uppercase letters, digits, or .&- characters", ErrInvalidOrderInput)
+	}
+	switch request.Side {
+	case model.OrderSideBuy, model.OrderSideSell:
+	default:
+		return fmt.Errorf("%w: side must be BUY or SELL", ErrInvalidOrderInput)
+	}
+	switch request.Type {
+	case model.OrderTypeMarket:
+		if request.LimitPricePaise != nil {
+			return fmt.Errorf("%w: MARKET order cannot have a limit price", ErrInvalidOrderInput)
+		}
+	case model.OrderTypeLimit:
+		if request.LimitPricePaise == nil || *request.LimitPricePaise <= 0 {
+			return fmt.Errorf("%w: LIMIT order requires a positive limit price in paise", ErrInvalidOrderInput)
+		}
+	default:
+		return fmt.Errorf("%w: type must be MARKET or LIMIT", ErrInvalidOrderInput)
+	}
+	if request.Quantity <= 0 {
+		return fmt.Errorf("%w: quantity must be greater than zero", ErrInvalidOrderInput)
+	}
+	if !validIdempotencyKeyPattern.MatchString(request.IdempotencyKey) {
+		return fmt.Errorf("%w: idempotency key must be 1-100 letters, digits, or ._:- characters", ErrInvalidOrderInput)
+	}
+	return nil
+}
+
+func hashCreateOrderRequest(request CreateOrderRequest) (string, error) {
+	canonical := struct {
+		UserID          string          `json:"user_id"`
+		Symbol          string          `json:"symbol"`
+		Side            model.OrderSide `json:"side"`
+		Type            model.OrderType `json:"type"`
+		Quantity        int64           `json:"quantity"`
+		LimitPricePaise *int64          `json:"limit_price_paise"`
+	}{
+		UserID:          request.UserID.String(),
+		Symbol:          request.Symbol,
+		Side:            request.Side,
+		Type:            request.Type,
+		Quantity:        request.Quantity,
+		LimitPricePaise: request.LimitPricePaise,
+	}
+
+	payload, err := json.Marshal(canonical)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(payload)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func resolveIdempotentOrder(existing *model.Order, requestHash string) (*model.Order, error) {
+	if existing.RequestHash != requestHash {
+		return nil, ErrIdempotencyConflict
+	}
+	return existing, nil
+}
