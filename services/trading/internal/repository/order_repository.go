@@ -1,0 +1,201 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
+	"github.com/jackc/pgx/v5/pgconn"
+	"gorm.io/gorm"
+)
+
+var (
+	ErrDuplicateOrderIdempotencyKey = errors.New("order idempotency key already exists for user")
+	ErrOrderVersionConflict         = errors.New("order was updated by another operation")
+)
+
+const orderIdempotencyConstraint = "uq_orders_user_idempotency"
+
+type OrderRepository struct {
+	db *gorm.DB
+}
+
+func NewOrderRepository(db *gorm.DB) *OrderRepository {
+	return &OrderRepository{db: db}
+}
+
+// CreateOrder stores a new order and identifies duplicate user-scoped keys.
+func (r *OrderRepository) CreateOrder(ctx context.Context, order *model.Order) error {
+	if order == nil {
+		return errors.New("order cannot be nil")
+	}
+
+	if err := r.db.WithContext(ctx).Create(order).Error; err != nil {
+		if isDuplicateOrderIdempotencyError(err) {
+			return fmt.Errorf("create order: %w", ErrDuplicateOrderIdempotencyKey)
+		}
+		return fmt.Errorf("create order: %w", err)
+	}
+
+	return nil
+}
+
+// GetOrderByID retrieves an order by its ID.
+func (r *OrderRepository) GetOrderByID(ctx context.Context, orderID uuid.UUID) (*model.Order, error) {
+	if orderID == uuid.Nil {
+		return nil, errors.New("order ID is required")
+	}
+
+	var order model.Order
+	err := r.db.WithContext(ctx).First(&order, "id = ?", orderID).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return nil, fmt.Errorf("get order by ID: %w", err)
+	}
+
+	return &order, nil
+}
+
+// GetOrderByUserID retrieves an order only if it belongs to the given user.
+func (r *OrderRepository) GetOrderByUserID(
+	ctx context.Context,
+	orderID uuid.UUID,
+	userID uuid.UUID,
+) (*model.Order, error) {
+	if orderID == uuid.Nil {
+		return nil, errors.New("order ID is required")
+	}
+	if userID == uuid.Nil {
+		return nil, errors.New("user ID is required")
+	}
+
+	var order model.Order
+	err := r.db.WithContext(ctx).
+		Where("id = ? AND user_id = ?", orderID, userID).
+		First(&order).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return nil, fmt.Errorf("get order by user ID: %w", err)
+	}
+
+	return &order, nil
+}
+
+// GetOrdersByUserID returns a user's orders, newest first.
+func (r *OrderRepository) GetOrdersByUserID(
+	ctx context.Context,
+	userID uuid.UUID,
+) ([]model.Order, error) {
+	if userID == uuid.Nil {
+		return nil, errors.New("user ID is required")
+	}
+
+	var orders []model.Order
+	err := r.db.WithContext(ctx).
+		Where("user_id = ?", userID).
+		Order("created_at DESC").
+		Order("id DESC").
+		Find(&orders).Error
+	if err != nil {
+		return nil, fmt.Errorf("get orders by user ID: %w", err)
+	}
+
+	return orders, nil
+}
+
+// GetOrderByIdempotencyKey finds an order using the user's idempotency key.
+func (r *OrderRepository) GetOrderByIdempotencyKey(
+	ctx context.Context,
+	userID uuid.UUID,
+	key string,
+) (*model.Order, error) {
+	if userID == uuid.Nil {
+		return nil, errors.New("user ID is required")
+	}
+	if key == "" {
+		return nil, errors.New("idempotency key is required")
+	}
+
+	var order model.Order
+	err := r.db.WithContext(ctx).
+		Where("user_id = ? AND idempotency_key = ?", userID, key).
+		First(&order).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return nil, fmt.Errorf("get order by idempotency key: %w", err)
+	}
+
+	return &order, nil
+}
+
+// UpdateOrder writes the order only if its version still matches the database.
+func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) error {
+	if order == nil {
+		return errors.New("order cannot be nil")
+	}
+	if order.ID == uuid.Nil {
+		return errors.New("order ID is required")
+	}
+	if order.Version <= 0 {
+		return errors.New("order version must be greater than zero")
+	}
+
+	updatedAt := time.Now().UTC()
+	result := r.db.WithContext(ctx).
+		Model(&model.Order{}).
+		Where("id = ? AND version = ?", order.ID, order.Version).
+		Updates(map[string]interface{}{
+			"user_id":                  order.UserID,
+			"idempotency_key":          order.IdempotencyKey,
+			"request_hash":             order.RequestHash,
+			"symbol":                   order.Symbol,
+			"side":                     order.Side,
+			"type":                     order.Type,
+			"status":                   order.Status,
+			"quantity":                 order.Quantity,
+			"filled_quantity":          order.FilledQuantity,
+			"limit_price_paise":        order.LimitPricePaise,
+			"average_fill_price_paise": order.AverageFillPricePaise,
+			"reserved_cash_paise":      order.ReservedCashPaise,
+			"reserved_quantity":        order.ReservedQuantity,
+			"reject_code":              order.RejectCode,
+			"accepted_at":              order.AcceptedAt,
+			"closed_at":                order.ClosedAt,
+			"updated_at":               updatedAt,
+			"version":                  gorm.Expr("version + 1"),
+		})
+	if result.Error != nil {
+		return fmt.Errorf("update order: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		var existing model.Order
+		err := r.db.WithContext(ctx).Select("id").First(&existing, "id = ?", order.ID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return gorm.ErrRecordNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("check order version after update: %w", err)
+		}
+		return ErrOrderVersionConflict
+	}
+
+	order.Version++
+	order.UpdatedAt = updatedAt
+	return nil
+}
+
+func isDuplicateOrderIdempotencyError(err error) bool {
+	var postgresErr *pgconn.PgError
+	return errors.As(err, &postgresErr) &&
+		postgresErr.Code == "23505" &&
+		postgresErr.ConstraintName == orderIdempotencyConstraint
+}
