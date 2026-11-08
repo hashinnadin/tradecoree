@@ -88,39 +88,6 @@ func (r *WalletRepository) GetWalletByID(
 	return &wallet, nil
 }
 
-// UpdateWallet saves wallet changes.
-func (r *WalletRepository) UpdateWallet(wallet *model.Wallet) error {
-	if wallet == nil {
-		return errors.New("wallet cannot be nil")
-	}
-
-	if wallet.ID == uuid.Nil {
-		return errors.New("wallet ID is required")
-	}
-
-	if wallet.AvailableBalance < 0 || wallet.ReservedBalance < 0 {
-		return errors.New("wallet balances cannot be negative")
-	}
-
-	result := r.db.Model(&model.Wallet{}).
-		Where("id = ?", wallet.ID).
-		Updates(map[string]interface{}{
-			"available_balance": wallet.AvailableBalance,
-			"reserved_balance":  wallet.ReservedBalance,
-			"currency":          wallet.Currency,
-		})
-
-	if result.Error != nil {
-		return fmt.Errorf("update wallet: %w", result.Error)
-	}
-
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
-	}
-
-	return nil
-}
-
 // GetOrCreateWallet retrieves the user's wallet or creates one if missing.
 func (r *WalletRepository) GetOrCreateWallet(
 	userID uuid.UUID,

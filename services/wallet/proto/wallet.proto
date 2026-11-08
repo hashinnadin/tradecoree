@@ -32,6 +32,10 @@ service WalletService {
   // Release reserved funds when an order is cancelled.
   rpc ReleaseFunds(ReleaseFundsRequest)
       returns (ReleaseFundsResponse);
+
+  // Settle reserved funds for a completed buy order exactly once.
+  rpc SettleFunds(SettleFundsRequest)
+      returns (SettleFundsResponse);
 }
 
 // Create wallet
@@ -123,4 +127,17 @@ message ReleaseFundsRequest {
 message ReleaseFundsResponse {
   string available_balance = 1;
   string reserved_balance = 2;
+}
+
+// Settle funds consumed by a completed buy order.
+message SettleFundsRequest {
+  string order_id = 1;
+  string amount = 2;
+  string idempotency_key = 3;
+}
+
+message SettleFundsResponse {
+  string transaction_id = 1;
+  string available_balance = 2;
+  string reserved_balance = 3;
 }

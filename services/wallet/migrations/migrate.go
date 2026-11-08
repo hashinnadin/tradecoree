@@ -12,6 +12,7 @@ var files embed.FS
 
 const initialSchemaVersion = 1
 const walletScopedIdempotencyVersion = 2
+const settlementAndLedgerVersion = 3
 
 // Apply installs any wallet schema migrations that have not been applied.
 func Apply(db *gorm.DB) error {
@@ -51,36 +52,65 @@ func Apply(db *gorm.DB) error {
 		if err != nil {
 			return err
 		}
+		if !applied {
+			// Do not remove or rewrite transactions. Refuse the index change if
+			// existing rows would violate the new per-wallet uniqueness rule.
+			var duplicates bool
+			if err := tx.Raw(`
+				SELECT EXISTS (
+					SELECT 1 FROM wallet_transactions
+					GROUP BY wallet_id, idempotency_key HAVING COUNT(*) > 1
+				)
+			`).Scan(&duplicates).Error; err != nil {
+				return fmt.Errorf("check wallet idempotency data: %w", err)
+			}
+			if duplicates {
+				return fmt.Errorf("cannot apply wallet migration %d: duplicate idempotency keys exist within a wallet", walletScopedIdempotencyVersion)
+			}
+
+			migrationV2, err := files.ReadFile("002_wallet_scoped_idempotency.sql")
+			if err != nil {
+				return fmt.Errorf("read wallet idempotency migration: %w", err)
+			}
+			if err := tx.Exec(string(migrationV2)).Error; err != nil {
+				return fmt.Errorf("apply wallet idempotency migration: %w", err)
+			}
+			if err := recordMigration(tx, walletScopedIdempotencyVersion); err != nil {
+				return fmt.Errorf("record wallet idempotency migration: %w", err)
+			}
+		}
+
+		applied, err = migrationApplied(tx, settlementAndLedgerVersion)
+		if err != nil {
+			return err
+		}
 		if applied {
 			return nil
 		}
 
-		// Do not remove or rewrite transactions. Refuse the index change if
-		// existing rows would violate the new per-wallet uniqueness rule.
-		var duplicates bool
+		var duplicateReservations bool
 		if err := tx.Raw(`
 			SELECT EXISTS (
-				SELECT 1
-				FROM wallet_transactions
-				GROUP BY wallet_id, idempotency_key
-				HAVING COUNT(*) > 1
+				SELECT 1 FROM wallet_transactions
+				WHERE type = 'RESERVE' AND order_id IS NOT NULL
+				GROUP BY wallet_id, order_id HAVING COUNT(*) > 1
 			)
-		`).Scan(&duplicates).Error; err != nil {
-			return fmt.Errorf("check wallet idempotency data: %w", err)
+		`).Scan(&duplicateReservations).Error; err != nil {
+			return fmt.Errorf("check duplicate order reservations: %w", err)
 		}
-		if duplicates {
-			return fmt.Errorf("cannot apply wallet migration %d: duplicate idempotency keys exist within a wallet", walletScopedIdempotencyVersion)
+		if duplicateReservations {
+			return fmt.Errorf("cannot apply wallet migration %d: orders have multiple reservation rows", settlementAndLedgerVersion)
 		}
 
-		migration, err := files.ReadFile("002_wallet_scoped_idempotency.sql")
+		migrationV3, err := files.ReadFile("003_settlement_and_immutable_ledger.sql")
 		if err != nil {
-			return fmt.Errorf("read wallet idempotency migration: %w", err)
+			return fmt.Errorf("read settlement migration: %w", err)
 		}
-		if err := tx.Exec(string(migration)).Error; err != nil {
-			return fmt.Errorf("apply wallet idempotency migration: %w", err)
+		if err := tx.Exec(string(migrationV3)).Error; err != nil {
+			return fmt.Errorf("apply settlement migration: %w", err)
 		}
-		if err := recordMigration(tx, walletScopedIdempotencyVersion); err != nil {
-			return fmt.Errorf("record wallet idempotency migration: %w", err)
+		if err := recordMigration(tx, settlementAndLedgerVersion); err != nil {
+			return fmt.Errorf("record settlement migration: %w", err)
 		}
 
 		return nil

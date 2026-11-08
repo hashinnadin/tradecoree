@@ -14,6 +14,7 @@ const (
 	TransactionWithdraw TransactionType = "WITHDRAW"
 	TransactionReserve  TransactionType = "RESERVE"
 	TransactionRelease  TransactionType = "RELEASE"
+	TransactionSettle   TransactionType = "SETTLE"
 )
 
 type TransactionStatus string
@@ -33,7 +34,6 @@ type WalletTransaction struct {
 	IdempotencyKey string            `gorm:"type:varchar(100);not null;uniqueIndex:idx_wallet_transactions_wallet_idempotency"`
 	OrderID        *uuid.UUID        `gorm:"type:uuid;index"`
 	CreatedAt      time.Time
-	UpdatedAt      time.Time
 }
 
 func (t *WalletTransaction) BeforeCreate(tx *gorm.DB) error {

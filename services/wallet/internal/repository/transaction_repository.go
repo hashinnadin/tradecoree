@@ -121,33 +121,3 @@ func (r *TransactionRepository) GetTransactionsByWalletID(
 
 	return transactions, nil
 }
-
-// UpdateTransactionStatus updates a transaction's status.
-func (r *TransactionRepository) UpdateTransactionStatus(
-	transactionID uuid.UUID,
-	status model.TransactionStatus,
-) error {
-	if transactionID == uuid.Nil {
-		return errors.New("transaction ID is required")
-	}
-
-	if status != model.TransactionPending &&
-		status != model.TransactionCompleted &&
-		status != model.TransactionFailed {
-		return errors.New("invalid transaction status")
-	}
-
-	result := r.db.Model(&model.WalletTransaction{}).
-		Where("id = ?", transactionID).
-		Update("status", status)
-
-	if result.Error != nil {
-		return fmt.Errorf("update transaction status: %w", result.Error)
-	}
-
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
-	}
-
-	return nil
-}

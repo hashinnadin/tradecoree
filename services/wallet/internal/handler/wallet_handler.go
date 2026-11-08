@@ -38,7 +38,7 @@ func userIDFromContext(ctx context.Context) (uuid.UUID, error) {
 	}
 
 	values := md.Get("user-id")
-	if len(values) == 0 || values[0] == "" {
+	if len(values) != 1 || values[0] == "" {
 		return uuid.Nil, status.Error(
 			codes.Unauthenticated,
 			"missing user identity",
@@ -46,7 +46,7 @@ func userIDFromContext(ctx context.Context) (uuid.UUID, error) {
 	}
 
 	userID, err := uuid.Parse(values[0])
-	if err != nil {
+	if err != nil || userID == uuid.Nil {
 		return uuid.Nil, status.Error(
 			codes.Unauthenticated,
 			"invalid user identity",
@@ -72,6 +72,9 @@ func toGRPCError(err error) error {
 		errors.Is(err, model.ErrIdempotencyKeyRequired):
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, model.ErrIdempotencyKeyConflict):
+		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, model.ErrDuplicateOrderReservation),
+		errors.Is(err, model.ErrDuplicateSettlement):
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, model.ErrInsufficientBalance),
 		errors.Is(err, model.ErrInsufficientReservedFunds),
@@ -322,6 +325,35 @@ func (h *WalletHandler) ReleaseFunds(
 	}
 
 	return &walletv1.ReleaseFundsResponse{
+		AvailableBalance: formatPaise(wallet.AvailableBalance),
+		ReservedBalance:  formatPaise(wallet.ReservedBalance),
+	}, nil
+}
+
+func (h *WalletHandler) SettleFunds(
+	ctx context.Context,
+	req *walletv1.SettleFundsRequest,
+) (*walletv1.SettleFundsResponse, error) {
+	userID, err := userIDFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	orderID, err := uuid.Parse(req.GetOrderId())
+	if err != nil || orderID == uuid.Nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid order ID")
+	}
+	amount, err := parsePaise(req.GetAmount())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid amount")
+	}
+	wallet, transactionID, err := h.walletService.SettleFunds(
+		userID, orderID, amount, req.GetIdempotencyKey(),
+	)
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	return &walletv1.SettleFundsResponse{
+		TransactionId:    transactionID.String(),
 		AvailableBalance: formatPaise(wallet.AvailableBalance),
 		ReservedBalance:  formatPaise(wallet.ReservedBalance),
 	}, nil

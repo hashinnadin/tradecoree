@@ -16,4 +16,6 @@ var (
 	ErrReservedBalanceOverflow    = errors.New("reserved balance overflow")
 	ErrReleaseExceedsReservation  = errors.New("release amount exceeds remaining reservation")
 	ErrReleasedExceedsReservation = errors.New("released amount exceeds reserved amount")
+	ErrDuplicateOrderReservation  = errors.New("order already has a funds reservation")
+	ErrDuplicateSettlement        = errors.New("order has already been settled")
 )

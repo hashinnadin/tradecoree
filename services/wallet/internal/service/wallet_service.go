@@ -331,6 +331,17 @@ func (s *WalletService) ReserveFunds(
 			return err
 		}
 
+		// An order may only reserve once, even if the caller changes its key.
+		var priorReservation model.WalletTransaction
+		err = tx.Where("wallet_id = ? AND order_id = ? AND type = ?", wallet.ID, orderID, model.TransactionReserve).
+			First(&priorReservation).Error
+		if err == nil {
+			return model.ErrDuplicateOrderReservation
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
 		if wallet.AvailableBalance < amount {
 			return model.ErrInsufficientBalance
 		}
@@ -429,14 +440,14 @@ func (s *WalletService) ReleaseFunds(
 			return err
 		}
 
-		// Total completed releases already made for this order.
+		// Releases and settlements both consume this order's reservation.
 		var totalReleased int64
 		err = tx.Model(&model.WalletTransaction{}).
 			Where(
-				"wallet_id = ? AND order_id = ? AND type = ? AND status = ?",
+				"wallet_id = ? AND order_id = ? AND type IN ? AND status = ?",
 				wallet.ID,
 				orderID,
-				model.TransactionRelease,
+				[]model.TransactionType{model.TransactionRelease, model.TransactionSettle},
 				model.TransactionCompleted,
 			).
 			Select("COALESCE(SUM(amount), 0)").
@@ -497,4 +508,97 @@ func (s *WalletService) ReleaseFunds(
 	}
 
 	return &wallet, nil
+}
+
+// SettleFunds consumes reserved funds for a completed buy order exactly once.
+func (s *WalletService) SettleFunds(
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	amount int64,
+	idempotencyKey string,
+) (*model.Wallet, uuid.UUID, error) {
+	if userID == uuid.Nil || orderID == uuid.Nil {
+		return nil, uuid.Nil, model.ErrInvalidWalletOrOrderID
+	}
+	if amount <= 0 {
+		return nil, uuid.Nil, model.ErrInvalidAmount
+	}
+	if idempotencyKey == "" {
+		return nil, uuid.Nil, model.ErrIdempotencyKeyRequired
+	}
+
+	var wallet model.Wallet
+	var transactionID uuid.UUID
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ?", userID).
+			First(&wallet).Error
+		if err != nil {
+			return err
+		}
+
+		var existing model.WalletTransaction
+		err = tx.Where("wallet_id = ? AND idempotency_key = ?", wallet.ID, idempotencyKey).
+			First(&existing).Error
+		if err == nil {
+			if existing.Type != model.TransactionSettle || existing.OrderID == nil ||
+				*existing.OrderID != orderID || existing.Amount != amount {
+				return model.ErrIdempotencyKeyConflict
+			}
+			transactionID = existing.ID
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		var priorSettlement model.WalletTransaction
+		err = tx.Where("wallet_id = ? AND order_id = ? AND type = ?", wallet.ID, orderID, model.TransactionSettle).
+			First(&priorSettlement).Error
+		if err == nil {
+			return model.ErrDuplicateSettlement
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		var totalReserved int64
+		if err := tx.Model(&model.WalletTransaction{}).
+			Where("wallet_id = ? AND order_id = ? AND type = ? AND status = ?", wallet.ID, orderID, model.TransactionReserve, model.TransactionCompleted).
+			Select("COALESCE(SUM(amount), 0)").Scan(&totalReserved).Error; err != nil {
+			return err
+		}
+		var totalConsumed int64
+		if err := tx.Model(&model.WalletTransaction{}).
+			Where("wallet_id = ? AND order_id = ? AND type IN ? AND status = ?", wallet.ID, orderID, []model.TransactionType{model.TransactionRelease, model.TransactionSettle}, model.TransactionCompleted).
+			Select("COALESCE(SUM(amount), 0)").Scan(&totalConsumed).Error; err != nil {
+			return err
+		}
+		if totalConsumed > totalReserved || amount > totalReserved-totalConsumed || wallet.ReservedBalance < amount {
+			return model.ErrInsufficientReservedFunds
+		}
+
+		wallet.ReservedBalance -= amount
+		if err := tx.Model(&model.Wallet{}).Where("id = ?", wallet.ID).Updates(map[string]interface{}{
+			"reserved_balance": wallet.ReservedBalance,
+			"updated_at":       gorm.Expr("NOW()"),
+		}).Error; err != nil {
+			return err
+		}
+
+		orderIDCopy := orderID
+		transaction := model.WalletTransaction{
+			WalletID: wallet.ID, Type: model.TransactionSettle, Amount: amount,
+			Status: model.TransactionCompleted, IdempotencyKey: idempotencyKey, OrderID: &orderIDCopy,
+		}
+		if err := tx.Create(&transaction).Error; err != nil {
+			return err
+		}
+		transactionID = transaction.ID
+		return tx.First(&wallet, "id = ?", wallet.ID).Error
+	})
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("settle funds: %w", err)
+	}
+	return &wallet, transactionID, nil
 }

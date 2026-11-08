@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -49,9 +50,7 @@ func setupWalletTest(t *testing.T) (*WalletService, *gorm.DB, uuid.UUID) {
 	}
 
 	t.Cleanup(func() {
-		// Delete only records belonging to this test's unique wallet.
-		_ = db.Where("wallet_id = ?", wallet.ID).
-			Delete(&model.WalletTransaction{}).Error
+		// Keep immutable ledger rows in the dedicated test database.
 		_ = db.Where("id = ?", wallet.ID).
 			Delete(&model.Wallet{}).Error
 	})
@@ -1294,7 +1293,6 @@ func TestIdempotencyKeyIsScopedToWallet(t *testing.T) {
 		t.Fatalf("create second wallet: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = db.Where("wallet_id = ?", secondWallet.ID).Delete(&model.WalletTransaction{}).Error
 		_ = db.Where("id = ?", secondWallet.ID).Delete(&model.Wallet{}).Error
 	})
 
@@ -1338,5 +1336,208 @@ func TestFailedReserveRollsBackWalletUpdate(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("failed reserve created %d transaction rows, want 0", count)
+	}
+}
+
+func TestSettleFundsSuccess(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	if _, err := svc.ReserveFunds(userID, orderID, 30000, "settle-reserve-"+uuid.NewString()); err != nil {
+		t.Fatalf("reserve funds: %v", err)
+	}
+	wallet, transactionID, err := svc.SettleFunds(userID, orderID, 30000, "settle-"+uuid.NewString())
+	if err != nil {
+		t.Fatalf("settle funds: %v", err)
+	}
+	if wallet.AvailableBalance != 70000 || wallet.ReservedBalance != 0 {
+		t.Fatalf("settled balances = (%d available, %d reserved), want (70000, 0)", wallet.AvailableBalance, wallet.ReservedBalance)
+	}
+	var tx model.WalletTransaction
+	if err := db.First(&tx, "id = ?", transactionID).Error; err != nil {
+		t.Fatalf("settlement ledger entry not found: %v", err)
+	}
+	if tx.Type != model.TransactionSettle || tx.OrderID == nil || *tx.OrderID != orderID || tx.Amount != 30000 {
+		t.Fatalf("incorrect settlement ledger entry: %+v", tx)
+	}
+}
+
+func TestSettleFundsDuplicateSameKeyIsIdempotent(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	if _, err := svc.ReserveFunds(userID, orderID, 30000, "settle-duplicate-reserve-"+uuid.NewString()); err != nil {
+		t.Fatalf("reserve funds: %v", err)
+	}
+	key := "settle-duplicate-" + uuid.NewString()
+	_, firstID, err := svc.SettleFunds(userID, orderID, 30000, key)
+	if err != nil {
+		t.Fatalf("first settlement: %v", err)
+	}
+	wallet, retryID, err := svc.SettleFunds(userID, orderID, 30000, key)
+	if err != nil {
+		t.Fatalf("idempotent settlement retry: %v", err)
+	}
+	if firstID != retryID || wallet.ReservedBalance != 0 {
+		t.Fatalf("retry changed result: IDs %s / %s; reserved=%d", firstID, retryID, wallet.ReservedBalance)
+	}
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).Where("wallet_id = ? AND order_id = ? AND type = ?", wallet.ID, orderID, model.TransactionSettle).Count(&count).Error; err != nil {
+		t.Fatalf("count settlement rows: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("settlement rows = %d, want 1", count)
+	}
+}
+
+func TestSettleFundsRejectsSecondSettlementWithDifferentKey(t *testing.T) {
+	svc, _, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	if _, err := svc.ReserveFunds(userID, orderID, 30000, "settle-second-reserve-"+uuid.NewString()); err != nil {
+		t.Fatalf("reserve funds: %v", err)
+	}
+	if _, _, err := svc.SettleFunds(userID, orderID, 20000, "settle-first-"+uuid.NewString()); err != nil {
+		t.Fatalf("first settlement: %v", err)
+	}
+	if _, _, err := svc.SettleFunds(userID, orderID, 10000, "settle-second-"+uuid.NewString()); !errors.Is(err, model.ErrDuplicateSettlement) {
+		t.Fatalf("second settlement error = %v, want duplicate settlement", err)
+	}
+}
+
+func TestSettleFundsInsufficientReservedBalance(t *testing.T) {
+	svc, _, userID := setupWalletTest(t)
+	if _, _, err := svc.SettleFunds(userID, uuid.New(), 100, "settle-unreserved-"+uuid.NewString()); !errors.Is(err, model.ErrInsufficientReservedFunds) {
+		t.Fatalf("settlement error = %v, want insufficient reserved funds", err)
+	}
+}
+
+func TestReserveSameOrderWithDifferentKeysRejected(t *testing.T) {
+	svc, _, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	if _, err := svc.ReserveFunds(userID, orderID, 10000, "reserve-order-a-"+uuid.NewString()); err != nil {
+		t.Fatalf("first reservation: %v", err)
+	}
+	if _, err := svc.ReserveFunds(userID, orderID, 10000, "reserve-order-b-"+uuid.NewString()); !errors.Is(err, model.ErrDuplicateOrderReservation) {
+		t.Fatalf("second reservation error = %v, want duplicate reservation", err)
+	}
+}
+
+func TestConcurrentReservationsForSameOrderDifferentKeys(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	const requests = 8
+	start := make(chan struct{})
+	results := make(chan error, requests)
+	var wg sync.WaitGroup
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.ReserveFunds(userID, orderID, 10000, "reserve-race-"+uuid.NewString())
+			results <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		} else if !errors.Is(err, model.ErrDuplicateOrderReservation) {
+			t.Errorf("unexpected reservation result: %v", err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("successful reservations = %d, want 1", successes)
+	}
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).First(&wallet).Error; err != nil {
+		t.Fatalf("fetch wallet: %v", err)
+	}
+	if wallet.AvailableBalance != 90000 || wallet.ReservedBalance != 10000 {
+		t.Fatalf("balances after duplicate race = (%d, %d), want (90000, 10000)", wallet.AvailableBalance, wallet.ReservedBalance)
+	}
+}
+
+func TestSettleFundsRollsBackWhenLedgerInsertFails(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	if _, err := svc.ReserveFunds(userID, orderID, 10000, "settle-rollback-reserve-"+uuid.NewString()); err != nil {
+		t.Fatalf("reserve funds: %v", err)
+	}
+	_, _, err := svc.SettleFunds(userID, orderID, 10000, strings.Repeat("x", 101))
+	if err == nil {
+		t.Fatal("expected overlong idempotency key to fail ledger insertion")
+	}
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).First(&wallet).Error; err != nil {
+		t.Fatalf("fetch wallet: %v", err)
+	}
+	if wallet.AvailableBalance != 90000 || wallet.ReservedBalance != 10000 {
+		t.Fatalf("failed settlement changed balances: (%d, %d)", wallet.AvailableBalance, wallet.ReservedBalance)
+	}
+	var count int64
+	if err := db.Model(&model.WalletTransaction{}).Where("wallet_id = ? AND order_id = ? AND type = ?", wallet.ID, orderID, model.TransactionSettle).Count(&count).Error; err != nil {
+		t.Fatalf("count settlement rows: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("failed settlement created %d ledger rows", count)
+	}
+}
+
+func TestReleaseAndSettlementSerializeOnWalletRow(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	orderID := uuid.New()
+	if _, err := svc.ReserveFunds(userID, orderID, 30000, "release-settle-reserve-"+uuid.NewString()); err != nil {
+		t.Fatalf("reserve funds: %v", err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, err := svc.ReleaseFunds(userID, orderID, 10000, "release-race-"+uuid.NewString())
+		results <- err
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, _, err := svc.SettleFunds(userID, orderID, 20000, "settle-race-"+uuid.NewString())
+		results <- err
+	}()
+	close(start)
+	wg.Wait()
+	close(results)
+	for err := range results {
+		if err != nil {
+			t.Errorf("release/settlement operation failed: %v", err)
+		}
+	}
+	var wallet model.Wallet
+	if err := db.Where("user_id = ?", userID).First(&wallet).Error; err != nil {
+		t.Fatalf("fetch wallet: %v", err)
+	}
+	if wallet.AvailableBalance != 80000 || wallet.ReservedBalance != 0 {
+		t.Fatalf("final balances = (%d, %d), want (80000, 0)", wallet.AvailableBalance, wallet.ReservedBalance)
+	}
+}
+
+func TestWalletTransactionHistoryIsImmutable(t *testing.T) {
+	svc, db, userID := setupWalletTest(t)
+	wallet, transactionID, err := svc.AddFunds(userID, 100, "immutable-ledger-"+uuid.NewString())
+	if err != nil {
+		t.Fatalf("create transaction: %v", err)
+	}
+	if err := db.Model(&model.WalletTransaction{}).Where("id = ?", transactionID).Update("amount", 200).Error; err == nil {
+		t.Fatal("expected transaction update to be rejected")
+	}
+	var transaction model.WalletTransaction
+	if err := db.First(&transaction, "id = ?", transactionID).Error; err != nil {
+		t.Fatalf("read immutable transaction: %v", err)
+	}
+	if transaction.Amount != 100 || wallet.AvailableBalance != 100100 {
+		t.Fatalf("ledger or wallet changed unexpectedly: transaction amount=%d, balance=%d", transaction.Amount, wallet.AvailableBalance)
 	}
 }

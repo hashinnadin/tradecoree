@@ -67,7 +67,7 @@ func setupWalletHandlerTest(t *testing.T) (*WalletHandler, *gorm.DB, uuid.UUID) 
 		t.Fatalf("create test wallet: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = db.Where("wallet_id = ?", wallet.ID).Delete(&model.WalletTransaction{}).Error
+		// Keep immutable ledger rows in the dedicated test database.
 		_ = db.Where("id = ?", wallet.ID).Delete(&model.Wallet{}).Error
 	})
 	walletService := service.NewWalletService(db, repository.NewWalletRepository(db), repository.NewTransactionRepository(db))
@@ -76,6 +76,53 @@ func setupWalletHandlerTest(t *testing.T) (*WalletHandler, *gorm.DB, uuid.UUID) 
 
 func walletContextForUser(userID uuid.UUID) context.Context {
 	return metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", userID.String()))
+}
+
+func TestUserIDFromContextRequiresSingleValidIdentity(t *testing.T) {
+	want := uuid.New()
+	tests := []struct {
+		name string
+		ctx  context.Context
+		want uuid.UUID
+	}{
+		{name: "valid propagated identity", ctx: walletContextForUser(want), want: want},
+		{name: "missing identity", ctx: metadata.NewIncomingContext(context.Background(), metadata.MD{})},
+		{name: "malformed identity", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", "not-a-uuid"))},
+		{name: "nil identity", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", uuid.Nil.String()))},
+		{name: "ambiguous identity", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", want.String(), "user-id", uuid.NewString()))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := userIDFromContext(tt.ctx)
+			if tt.want == uuid.Nil {
+				if err == nil {
+					t.Fatalf("expected invalid identity error, got %s", got)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Fatalf("identity = %s, error = %v; want %s", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestWalletHandlerUsesPropagatedUserIdentity(t *testing.T) {
+	handler, db, userID := setupWalletHandlerTest(t)
+	otherWallet := model.Wallet{UserID: uuid.New(), Currency: "INR", AvailableBalance: 4321}
+	if err := db.Create(&otherWallet).Error; err != nil {
+		t.Fatalf("create second wallet: %v", err)
+	}
+	response, err := handler.GetBalance(walletContextForUser(otherWallet.UserID), &walletv1.GetBalanceRequest{})
+	if err != nil {
+		t.Fatalf("GetBalance with propagated identity: %v", err)
+	}
+	if response.GetWalletId() != otherWallet.ID.String() || response.GetAvailableBalance() != "43.21" {
+		t.Fatalf("wallet response = (%s, %s), want (%s, 43.21)", response.GetWalletId(), response.GetAvailableBalance(), otherWallet.ID)
+	}
+	if response.GetWalletId() == userID.String() {
+		t.Fatal("response exposed an unrelated wallet")
+	}
 }
 
 func TestAddFundsReturnsTransactionID(t *testing.T) {
