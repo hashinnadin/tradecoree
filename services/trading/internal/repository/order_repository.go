@@ -110,6 +110,61 @@ func (r *OrderRepository) GetOrdersByUserID(
 	return orders, nil
 }
 
+type OrderHistoryFilter struct {
+	Status    model.OrderStatus
+	Symbol    string
+	Side      model.OrderSide
+	Type      model.OrderType
+	StartDate *time.Time
+	EndDate   *time.Time
+	Limit     int
+	Offset    int
+}
+
+// GetOrderHistory returns a user's orders matching the supplied filters.
+func (r *OrderRepository) GetOrderHistory(
+	ctx context.Context,
+	userID uuid.UUID,
+	filter OrderHistoryFilter,
+) ([]model.Order, error) {
+	if userID == uuid.Nil {
+		return nil, errors.New("user ID is required")
+	}
+
+	var orders []model.Order
+	query := r.db.WithContext(ctx).Where("user_id = ?", userID)
+	if filter.Status != "" {
+		query = query.Where("status = ?", filter.Status)
+	}
+	if filter.Symbol != "" {
+		query = query.Where("symbol = ?", filter.Symbol)
+	}
+	if filter.Side != "" {
+		query = query.Where("side = ?", filter.Side)
+	}
+	if filter.Type != "" {
+		query = query.Where("type = ?", filter.Type)
+	}
+	if filter.StartDate != nil {
+		query = query.Where("created_at >= ?", *filter.StartDate)
+	}
+	if filter.EndDate != nil {
+		query = query.Where("created_at <= ?", *filter.EndDate)
+	}
+
+	err := query.
+		Order("created_at DESC").
+		Order("id DESC").
+		Limit(filter.Limit).
+		Offset(filter.Offset).
+		Find(&orders).Error
+	if err != nil {
+		return nil, fmt.Errorf("get order history: %w", err)
+	}
+
+	return orders, nil
+}
+
 // GetOrderByIdempotencyKey finds an order using the user's idempotency key.
 func (r *OrderRepository) GetOrderByIdempotencyKey(
 	ctx context.Context,

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
@@ -18,6 +19,11 @@ type fakeOrderStore struct {
 	orders        map[string]*model.Order
 	createErr     error
 	lookupErr     error
+	getOrderErr   error
+	historyErr    error
+	historyResult []model.Order
+	historyFilter repository.OrderHistoryFilter
+	historyUserID uuid.UUID
 	lookupBarrier chan struct{}
 	lookupReady   chan struct{}
 	lookupCalls   int
@@ -76,6 +82,40 @@ func (f *fakeOrderStore) GetOrderByIdempotencyKey(
 	}
 	copy := *order
 	return &copy, nil
+}
+
+func (f *fakeOrderStore) GetOrderByUserID(
+	_ context.Context,
+	orderID uuid.UUID,
+	userID uuid.UUID,
+) (*model.Order, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getOrderErr != nil {
+		return nil, f.getOrderErr
+	}
+	for _, order := range f.orders {
+		if order.ID == orderID && order.UserID == userID {
+			copy := *order
+			return &copy, nil
+		}
+	}
+	return nil, gorm.ErrRecordNotFound
+}
+
+func (f *fakeOrderStore) GetOrderHistory(
+	_ context.Context,
+	userID uuid.UUID,
+	filter repository.OrderHistoryFilter,
+) ([]model.Order, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.historyUserID = userID
+	f.historyFilter = filter
+	if f.historyErr != nil {
+		return nil, f.historyErr
+	}
+	return append([]model.Order(nil), f.historyResult...), nil
 }
 
 func fakeStoreKey(userID uuid.UUID, key string) string {
@@ -256,5 +296,158 @@ func TestCreateOrderResolvesRepositoryDuplicate(t *testing.T) {
 	}
 	if order.ID != stored.ID {
 		t.Fatalf("CreateOrder() ID = %s, want existing ID %s", order.ID, stored.ID)
+	}
+}
+
+func TestGetOrder(t *testing.T) {
+	store := newFakeOrderStore()
+	service := NewOrderService(store)
+	request := validCreateOrderRequest()
+	created, err := service.CreateOrder(context.Background(), request)
+	if err != nil {
+		t.Fatalf("CreateOrder() error = %v", err)
+	}
+
+	got, err := service.GetOrder(context.Background(), request.UserID, created.ID)
+	if err != nil {
+		t.Fatalf("GetOrder() error = %v", err)
+	}
+	if got.ID != created.ID || got.UserID != request.UserID {
+		t.Fatalf("GetOrder() returned unexpected order: %+v", got)
+	}
+}
+
+func TestGetOrderRejectsInvalidUUIDs(t *testing.T) {
+	service := NewOrderService(newFakeOrderStore())
+	validID := uuid.New()
+	tests := []struct {
+		name    string
+		userID  uuid.UUID
+		orderID uuid.UUID
+	}{
+		{name: "nil user ID", userID: uuid.Nil, orderID: validID},
+		{name: "nil order ID", userID: validID, orderID: uuid.Nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := service.GetOrder(context.Background(), test.userID, test.orderID); !errors.Is(err, ErrInvalidOrderInput) {
+				t.Fatalf("GetOrder() error = %v, want ErrInvalidOrderInput", err)
+			}
+		})
+	}
+}
+
+func TestGetOrderNotFoundAndUserIsolation(t *testing.T) {
+	store := newFakeOrderStore()
+	service := NewOrderService(store)
+	userID := uuid.New()
+	otherUserID := uuid.New()
+	order := &model.Order{ID: uuid.New(), UserID: userID}
+	store.orders[fakeStoreKey(userID, "owned")] = order
+
+	if _, err := service.GetOrder(context.Background(), userID, uuid.New()); !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("missing order error = %v, want ErrOrderNotFound", err)
+	}
+	if _, err := service.GetOrder(context.Background(), otherUserID, order.ID); !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("other user's order error = %v, want ErrOrderNotFound", err)
+	}
+}
+
+func TestGetOrderRepositoryError(t *testing.T) {
+	store := newFakeOrderStore()
+	store.getOrderErr = errors.New("database unavailable")
+	_, err := NewOrderService(store).GetOrder(context.Background(), uuid.New(), uuid.New())
+	if err == nil || !errors.Is(err, store.getOrderErr) {
+		t.Fatalf("GetOrder() error = %v, want wrapped repository error", err)
+	}
+}
+
+func TestGetOrderHistoryForwardsFilters(t *testing.T) {
+	store := newFakeOrderStore()
+	service := NewOrderService(store)
+	userID := uuid.New()
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 1, 8, 23, 59, 59, 0, time.UTC)
+	store.historyResult = []model.Order{{ID: uuid.New(), UserID: userID}}
+	filter := GetOrderHistoryRequest{
+		Status:    model.OrderStatusPartiallyFilled,
+		Symbol:    "INFY",
+		Side:      model.OrderSideSell,
+		Type:      model.OrderTypeLimit,
+		StartDate: &start,
+		EndDate:   &end,
+		Limit:     37,
+		Offset:    12,
+	}
+
+	orders, err := service.GetOrderHistory(context.Background(), userID, filter)
+	if err != nil {
+		t.Fatalf("GetOrderHistory() error = %v", err)
+	}
+	if len(orders) != 1 || orders[0].UserID != userID || store.historyUserID != userID {
+		t.Fatalf("unexpected user-scoped history result: orders=%+v user=%s", orders, store.historyUserID)
+	}
+	got := store.historyFilter
+	if got.Status != filter.Status || got.Symbol != filter.Symbol || got.Side != filter.Side || got.Type != filter.Type ||
+		got.StartDate == nil || !got.StartDate.Equal(start) || got.EndDate == nil || !got.EndDate.Equal(end) ||
+		got.Limit != filter.Limit || got.Offset != filter.Offset {
+		t.Fatalf("repository received unexpected filters: %+v", got)
+	}
+}
+
+func TestGetOrderHistoryPaginationDefaultsAndMaximum(t *testing.T) {
+	service := NewOrderService(newFakeOrderStore())
+	userID := uuid.New()
+
+	if _, err := service.GetOrderHistory(context.Background(), userID, GetOrderHistoryRequest{}); err != nil {
+		t.Fatalf("default pagination request error = %v", err)
+	}
+	if got := service.orders.(*fakeOrderStore).historyFilter; got.Limit != defaultOrderHistoryLimit || got.Offset != 0 {
+		t.Fatalf("default pagination = limit %d offset %d", got.Limit, got.Offset)
+	}
+
+	if _, err := service.GetOrderHistory(context.Background(), userID, GetOrderHistoryRequest{Limit: 500}); err != nil {
+		t.Fatalf("maximum pagination request error = %v", err)
+	}
+	if got := service.orders.(*fakeOrderStore).historyFilter; got.Limit != maxOrderHistoryLimit {
+		t.Fatalf("maximum limit = %d, want %d", got.Limit, maxOrderHistoryLimit)
+	}
+}
+
+func TestGetOrderHistoryValidatesFilters(t *testing.T) {
+	start := time.Date(2026, 1, 9, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 1, 8, 23, 59, 59, 0, time.UTC)
+	tests := []struct {
+		name   string
+		filter GetOrderHistoryRequest
+	}{
+		{name: "invalid status", filter: GetOrderHistoryRequest{Status: "UNKNOWN"}},
+		{name: "invalid symbol", filter: GetOrderHistoryRequest{Symbol: "bad symbol"}},
+		{name: "invalid side", filter: GetOrderHistoryRequest{Side: "HOLD"}},
+		{name: "invalid type", filter: GetOrderHistoryRequest{Type: "STOP"}},
+		{name: "end before start", filter: GetOrderHistoryRequest{StartDate: &start, EndDate: &end}},
+		{name: "negative limit", filter: GetOrderHistoryRequest{Limit: -1}},
+		{name: "negative offset", filter: GetOrderHistoryRequest{Offset: -1}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := newFakeOrderStore()
+			_, err := NewOrderService(store).GetOrderHistory(context.Background(), uuid.New(), test.filter)
+			if !errors.Is(err, ErrInvalidOrderHistory) {
+				t.Fatalf("GetOrderHistory() error = %v, want ErrInvalidOrderHistory", err)
+			}
+			if store.historyUserID != uuid.Nil {
+				t.Fatal("invalid filters reached repository")
+			}
+		})
+	}
+}
+
+func TestGetOrderHistoryRepositoryError(t *testing.T) {
+	store := newFakeOrderStore()
+	store.historyErr = errors.New("query failed")
+	_, err := NewOrderService(store).GetOrderHistory(context.Background(), uuid.New(), GetOrderHistoryRequest{})
+	if err == nil || !errors.Is(err, store.historyErr) {
+		t.Fatalf("GetOrderHistory() error = %v, want wrapped repository error", err)
 	}
 }

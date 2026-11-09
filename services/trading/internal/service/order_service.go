@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
@@ -17,7 +18,14 @@ import (
 
 var (
 	ErrInvalidOrderInput   = errors.New("invalid order input")
+	ErrInvalidOrderHistory = errors.New("invalid order history filters")
 	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different order")
+	ErrOrderNotFound       = errors.New("order not found")
+)
+
+const (
+	defaultOrderHistoryLimit = 20
+	maxOrderHistoryLimit     = 100
 )
 
 var (
@@ -27,7 +35,9 @@ var (
 
 type OrderStore interface {
 	CreateOrder(context.Context, *model.Order) error
+	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
 	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
+	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
 }
 
 type OrderService struct {
@@ -46,6 +56,17 @@ type CreateOrderRequest struct {
 	Type            model.OrderType
 	Quantity        int64
 	LimitPricePaise *int64
+}
+
+type GetOrderHistoryRequest struct {
+	Status    model.OrderStatus
+	Symbol    string
+	Side      model.OrderSide
+	Type      model.OrderType
+	StartDate *time.Time
+	EndDate   *time.Time
+	Limit     int
+	Offset    int
 }
 
 // CreateOrder validates the request, applies user-scoped idempotency, and
@@ -100,6 +121,92 @@ func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderReque
 	}
 
 	return order, nil
+}
+
+// GetOrder returns an order only when it belongs to the requesting user.
+func (s *OrderService) GetOrder(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+) (*model.Order, error) {
+	if userID == uuid.Nil || orderID == uuid.Nil {
+		return nil, fmt.Errorf("%w: valid user and order IDs are required", ErrInvalidOrderInput)
+	}
+
+	order, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get order: %w", err)
+	}
+	return order, nil
+}
+
+// GetOrderHistory returns the authenticated user's matching orders, newest first.
+func (s *OrderService) GetOrderHistory(
+	ctx context.Context,
+	userID uuid.UUID,
+	filters GetOrderHistoryRequest,
+) ([]model.Order, error) {
+	if userID == uuid.Nil {
+		return nil, fmt.Errorf("%w: valid user ID is required", ErrInvalidOrderHistory)
+	}
+	if err := validateOrderHistoryFilters(filters); err != nil {
+		return nil, err
+	}
+	if filters.Limit == 0 {
+		filters.Limit = defaultOrderHistoryLimit
+	}
+	if filters.Limit > maxOrderHistoryLimit {
+		filters.Limit = maxOrderHistoryLimit
+	}
+
+	orders, err := s.orders.GetOrderHistory(ctx, userID, repository.OrderHistoryFilter{
+		Status:    filters.Status,
+		Symbol:    filters.Symbol,
+		Side:      filters.Side,
+		Type:      filters.Type,
+		StartDate: filters.StartDate,
+		EndDate:   filters.EndDate,
+		Limit:     filters.Limit,
+		Offset:    filters.Offset,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("get order history: %w", err)
+	}
+	return orders, nil
+}
+
+func validateOrderHistoryFilters(filters GetOrderHistoryRequest) error {
+	if filters.Status != "" {
+		switch filters.Status {
+		case model.OrderStatusPending, model.OrderStatusReserved, model.OrderStatusOpen,
+			model.OrderStatusPartiallyFilled, model.OrderStatusFilled,
+			model.OrderStatusCancelled, model.OrderStatusRejected:
+		default:
+			return fmt.Errorf("%w: unsupported status", ErrInvalidOrderHistory)
+		}
+	}
+	if filters.Symbol != "" && !validSymbolPattern.MatchString(filters.Symbol) {
+		return fmt.Errorf("%w: invalid symbol", ErrInvalidOrderHistory)
+	}
+	if filters.Side != "" && filters.Side != model.OrderSideBuy && filters.Side != model.OrderSideSell {
+		return fmt.Errorf("%w: side must be BUY or SELL", ErrInvalidOrderHistory)
+	}
+	if filters.Type != "" && filters.Type != model.OrderTypeMarket && filters.Type != model.OrderTypeLimit {
+		return fmt.Errorf("%w: type must be MARKET or LIMIT", ErrInvalidOrderHistory)
+	}
+	if filters.StartDate != nil && filters.EndDate != nil && filters.EndDate.Before(*filters.StartDate) {
+		return fmt.Errorf("%w: end date must not be before start date", ErrInvalidOrderHistory)
+	}
+	if filters.Limit < 0 {
+		return fmt.Errorf("%w: limit must not be negative", ErrInvalidOrderHistory)
+	}
+	if filters.Offset < 0 {
+		return fmt.Errorf("%w: offset must not be negative", ErrInvalidOrderHistory)
+	}
+	return nil
 }
 
 func validateCreateOrderRequest(request CreateOrderRequest) error {
