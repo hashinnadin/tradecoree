@@ -248,6 +248,42 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 	return nil
 }
 
+// CancelOrderIfVersion atomically cancels an eligible order if its owner,
+// status, and version still match the values read by the caller.
+func (r *OrderRepository) CancelOrderIfVersion(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	closedAt time.Time,
+) (bool, error) {
+	eligibleStatuses := []model.OrderStatus{
+		model.OrderStatusPending,
+		model.OrderStatusReserved,
+		model.OrderStatusOpen,
+		model.OrderStatusPartiallyFilled,
+	}
+	result := r.db.WithContext(ctx).
+		Model(&model.Order{}).
+		Where(
+			"id = ? AND user_id = ? AND version = ? AND status IN ?",
+			orderID,
+			userID,
+			expectedVersion,
+			eligibleStatuses,
+		).
+		Updates(map[string]interface{}{
+			"status":     model.OrderStatusCancelled,
+			"closed_at":  closedAt,
+			"updated_at": closedAt,
+			"version":    gorm.Expr("version + 1"),
+		})
+	if result.Error != nil {
+		return false, fmt.Errorf("cancel order conditionally: %w", result.Error)
+	}
+	return result.RowsAffected == 1, nil
+}
+
 func isDuplicateOrderIdempotencyError(err error) bool {
 	var postgresErr *pgconn.PgError
 	return errors.As(err, &postgresErr) &&

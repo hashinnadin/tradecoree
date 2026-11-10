@@ -15,18 +15,23 @@ import (
 )
 
 type fakeOrderStore struct {
-	mu            sync.Mutex
-	orders        map[string]*model.Order
-	createErr     error
-	lookupErr     error
-	getOrderErr   error
-	historyErr    error
-	historyResult []model.Order
-	historyFilter repository.OrderHistoryFilter
-	historyUserID uuid.UUID
-	lookupBarrier chan struct{}
-	lookupReady   chan struct{}
-	lookupCalls   int
+	mu                  sync.Mutex
+	orders              map[string]*model.Order
+	createErr           error
+	lookupErr           error
+	getOrderErr         error
+	historyErr          error
+	historyResult       []model.Order
+	historyFilter       repository.OrderHistoryFilter
+	historyUserID       uuid.UUID
+	cancelErr           error
+	cancelConflictOrder *model.Order
+	getOrderBarrier     chan struct{}
+	getOrderReady       chan struct{}
+	getOrderCalls       int
+	lookupBarrier       chan struct{}
+	lookupReady         chan struct{}
+	lookupCalls         int
 }
 
 func newFakeOrderStore() *fakeOrderStore {
@@ -90,6 +95,21 @@ func (f *fakeOrderStore) GetOrderByUserID(
 	userID uuid.UUID,
 ) (*model.Order, error) {
 	f.mu.Lock()
+	barrier := f.getOrderBarrier
+	waitForBarrier := false
+	if barrier != nil && f.getOrderCalls < 2 {
+		f.getOrderCalls++
+		waitForBarrier = true
+		if f.getOrderCalls == 2 {
+			close(f.getOrderReady)
+		}
+	}
+	f.mu.Unlock()
+	if waitForBarrier {
+		<-barrier
+	}
+
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.getOrderErr != nil {
 		return nil, f.getOrderErr
@@ -101,6 +121,40 @@ func (f *fakeOrderStore) GetOrderByUserID(
 		}
 	}
 	return nil, gorm.ErrRecordNotFound
+}
+
+func (f *fakeOrderStore) CancelOrderIfVersion(
+	_ context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	closedAt time.Time,
+) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cancelErr != nil {
+		return false, f.cancelErr
+	}
+	for key, order := range f.orders {
+		if order.ID != orderID || order.UserID != userID {
+			continue
+		}
+		if f.cancelConflictOrder != nil {
+			copy := *f.cancelConflictOrder
+			f.orders[key] = &copy
+			f.cancelConflictOrder = nil
+			return false, nil
+		}
+		if order.Version != expectedVersion || !isOrderCancellable(order.Status) {
+			return false, nil
+		}
+		order.Status = model.OrderStatusCancelled
+		order.ClosedAt = &closedAt
+		order.UpdatedAt = closedAt
+		order.Version++
+		return true, nil
+	}
+	return false, nil
 }
 
 func (f *fakeOrderStore) GetOrderHistory(
@@ -297,6 +351,186 @@ func TestCreateOrderResolvesRepositoryDuplicate(t *testing.T) {
 	if order.ID != stored.ID {
 		t.Fatalf("CreateOrder() ID = %s, want existing ID %s", order.ID, stored.ID)
 	}
+}
+
+func seedFakeOrder(store *fakeOrderStore, order *model.Order) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	copy := *order
+	store.orders[fakeStoreKey(order.UserID, order.IdempotencyKey)] = &copy
+}
+
+func TestCancelOrderSuccessfully(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "cancel-one",
+		Status: model.OrderStatusOpen, Quantity: 10, Version: 3,
+	}
+	seedFakeOrder(store, order)
+
+	cancelled, err := NewOrderService(store).CancelOrder(context.Background(), order.UserID, order.ID)
+	if err != nil {
+		t.Fatalf("CancelOrder() error = %v", err)
+	}
+	if cancelled.Status != model.OrderStatusCancelled || cancelled.Version != 4 || cancelled.ClosedAt == nil {
+		t.Fatalf("unexpected cancelled order: %+v", cancelled)
+	}
+}
+
+func TestCancelPartiallyFilledOrderPreservesFilledQuantity(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "cancel-partial",
+		Status: model.OrderStatusPartiallyFilled, Quantity: 10, FilledQuantity: 4,
+		ReservedQuantity: 6, Version: 2,
+	}
+	seedFakeOrder(store, order)
+
+	cancelled, err := NewOrderService(store).CancelOrder(context.Background(), order.UserID, order.ID)
+	if err != nil {
+		t.Fatalf("CancelOrder() error = %v", err)
+	}
+	if cancelled.Status != model.OrderStatusCancelled || cancelled.FilledQuantity != 4 || cancelled.Quantity != 10 {
+		t.Fatalf("cancellation changed filled/requested quantity: %+v", cancelled)
+	}
+}
+
+func TestCancelAlreadyCancelledOrderIsIdempotent(t *testing.T) {
+	store := newFakeOrderStore()
+	closedAt := time.Now().UTC().Add(-time.Minute)
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "cancel-twice",
+		Status: model.OrderStatusCancelled, Quantity: 5, FilledQuantity: 1,
+		ClosedAt: &closedAt, Version: 5,
+	}
+	seedFakeOrder(store, order)
+
+	cancelled, err := NewOrderService(store).CancelOrder(context.Background(), order.UserID, order.ID)
+	if err != nil {
+		t.Fatalf("repeat CancelOrder() error = %v", err)
+	}
+	if cancelled.Version != order.Version || cancelled.ClosedAt == nil || !cancelled.ClosedAt.Equal(closedAt) {
+		t.Fatalf("repeat cancellation modified the order: %+v", cancelled)
+	}
+}
+
+func TestCancelFilledOrRejectedOrderIsNotAllowed(t *testing.T) {
+	for _, status := range []model.OrderStatus{model.OrderStatusFilled, model.OrderStatusRejected} {
+		t.Run(string(status), func(t *testing.T) {
+			store := newFakeOrderStore()
+			order := &model.Order{
+				ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "terminal-" + string(status),
+				Status: status, Quantity: 5, FilledQuantity: 5, Version: 2,
+			}
+			seedFakeOrder(store, order)
+			if _, err := NewOrderService(store).CancelOrder(context.Background(), order.UserID, order.ID); !errors.Is(err, ErrOrderCancellationNotAllowed) {
+				t.Fatalf("CancelOrder() error = %v, want ErrOrderCancellationNotAllowed", err)
+			}
+		})
+	}
+}
+
+func TestCancelOrderValidatesUUIDsAndUserOwnership(t *testing.T) {
+	service := NewOrderService(newFakeOrderStore())
+	validID := uuid.New()
+	if _, err := service.CancelOrder(context.Background(), uuid.Nil, validID); !errors.Is(err, ErrInvalidOrderInput) {
+		t.Fatalf("nil user ID error = %v", err)
+	}
+	if _, err := service.CancelOrder(context.Background(), uuid.New(), uuid.Nil); !errors.Is(err, ErrInvalidOrderInput) {
+		t.Fatalf("nil order ID error = %v", err)
+	}
+
+	store := newFakeOrderStore()
+	owner := uuid.New()
+	order := &model.Order{
+		ID: uuid.New(), UserID: owner, IdempotencyKey: "private-order", Status: model.OrderStatusOpen,
+	}
+	seedFakeOrder(store, order)
+	if _, err := NewOrderService(store).CancelOrder(context.Background(), uuid.New(), order.ID); !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("other user's order error = %v, want ErrOrderNotFound", err)
+	}
+}
+
+func TestConcurrentCancelRequestsAreIdempotent(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "cancel-race",
+		Status: model.OrderStatusOpen, Quantity: 8, Version: 1,
+	}
+	seedFakeOrder(store, order)
+	store.getOrderBarrier = make(chan struct{})
+	store.getOrderReady = make(chan struct{})
+	service := NewOrderService(store)
+
+	results := make(chan *model.Order, 2)
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			result, err := service.CancelOrder(context.Background(), order.UserID, order.ID)
+			results <- result
+			errs <- err
+		}()
+	}
+	<-store.getOrderReady
+	close(store.getOrderBarrier)
+
+	first, second := <-results, <-results
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent CancelOrder() error = %v", err)
+		}
+	}
+	if first.Status != model.OrderStatusCancelled || second.Status != model.OrderStatusCancelled || first.Version != 2 || second.Version != 2 {
+		t.Fatalf("concurrent cancellations returned inconsistent results: first=%+v second=%+v", first, second)
+	}
+}
+
+func TestCancelOrderDoesNotOverwriteConcurrentFill(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "cancel-vs-fill",
+		Status: model.OrderStatusOpen, Quantity: 10, Version: 1,
+	}
+	seedFakeOrder(store, order)
+	concurrentlyFilled := *order
+	concurrentlyFilled.Status = model.OrderStatusPartiallyFilled
+	concurrentlyFilled.FilledQuantity = 3
+	concurrentlyFilled.Version = 2
+	store.cancelConflictOrder = &concurrentlyFilled
+
+	if _, err := NewOrderService(store).CancelOrder(context.Background(), order.UserID, order.ID); !errors.Is(err, ErrOrderCancellationConflict) {
+		t.Fatalf("CancelOrder() error = %v, want ErrOrderCancellationConflict", err)
+	}
+	current, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != model.OrderStatusPartiallyFilled || current.FilledQuantity != 3 || current.Version != 2 {
+		t.Fatalf("concurrent fill was overwritten: %+v", current)
+	}
+}
+
+func TestCancelOrderRepositoryErrors(t *testing.T) {
+	t.Run("initial read", func(t *testing.T) {
+		store := newFakeOrderStore()
+		store.getOrderErr = errors.New("read failed")
+		if _, err := NewOrderService(store).CancelOrder(context.Background(), uuid.New(), uuid.New()); err == nil || !errors.Is(err, store.getOrderErr) {
+			t.Fatalf("CancelOrder() error = %v, want wrapped read error", err)
+		}
+	})
+
+	t.Run("conditional update", func(t *testing.T) {
+		store := newFakeOrderStore()
+		order := &model.Order{
+			ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "cancel-db-error",
+			Status: model.OrderStatusOpen, Version: 1,
+		}
+		seedFakeOrder(store, order)
+		store.cancelErr = errors.New("update failed")
+		if _, err := NewOrderService(store).CancelOrder(context.Background(), order.UserID, order.ID); err == nil || !errors.Is(err, store.cancelErr) {
+			t.Fatalf("CancelOrder() error = %v, want wrapped update error", err)
+		}
+	})
 }
 
 func TestGetOrder(t *testing.T) {

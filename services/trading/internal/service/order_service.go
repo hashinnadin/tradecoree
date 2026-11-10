@@ -17,10 +17,12 @@ import (
 )
 
 var (
-	ErrInvalidOrderInput   = errors.New("invalid order input")
-	ErrInvalidOrderHistory = errors.New("invalid order history filters")
-	ErrIdempotencyConflict = errors.New("idempotency key was already used for a different order")
-	ErrOrderNotFound       = errors.New("order not found")
+	ErrInvalidOrderInput           = errors.New("invalid order input")
+	ErrInvalidOrderHistory         = errors.New("invalid order history filters")
+	ErrIdempotencyConflict         = errors.New("idempotency key was already used for a different order")
+	ErrOrderNotFound               = errors.New("order not found")
+	ErrOrderCancellationNotAllowed = errors.New("order cannot be cancelled in its current state")
+	ErrOrderCancellationConflict   = errors.New("order changed while cancellation was in progress")
 )
 
 const (
@@ -38,6 +40,7 @@ type OrderStore interface {
 	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
 	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
 	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
+	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, time.Time) (bool, error)
 }
 
 type OrderService struct {
@@ -176,6 +179,70 @@ func (s *OrderService) GetOrderHistory(
 		return nil, fmt.Errorf("get order history: %w", err)
 	}
 	return orders, nil
+}
+
+// CancelOrder cancels an order's remaining quantity using version-checked
+// persistence so a concurrent fill cannot be overwritten.
+func (s *OrderService) CancelOrder(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+) (*model.Order, error) {
+	if userID == uuid.Nil || orderID == uuid.Nil {
+		return nil, fmt.Errorf("%w: valid user and order IDs are required", ErrInvalidOrderInput)
+	}
+
+	order, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load order for cancellation: %w", err)
+	}
+	if order.Status == model.OrderStatusCancelled {
+		return order, nil
+	}
+	if !isOrderCancellable(order.Status) {
+		return nil, ErrOrderCancellationNotAllowed
+	}
+
+	closedAt := time.Now().UTC()
+	updated, err := s.orders.CancelOrderIfVersion(ctx, userID, orderID, order.Version, closedAt)
+	if err != nil {
+		return nil, fmt.Errorf("cancel order: %w", err)
+	}
+	if updated {
+		order.Status = model.OrderStatusCancelled
+		order.ClosedAt = &closedAt
+		order.UpdatedAt = closedAt
+		order.Version++
+		return order, nil
+	}
+
+	current, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reload order after cancellation conflict: %w", err)
+	}
+	if current.Status == model.OrderStatusCancelled {
+		return current, nil
+	}
+	if !isOrderCancellable(current.Status) {
+		return nil, ErrOrderCancellationNotAllowed
+	}
+	return nil, ErrOrderCancellationConflict
+}
+
+func isOrderCancellable(status model.OrderStatus) bool {
+	switch status {
+	case model.OrderStatusPending, model.OrderStatusReserved, model.OrderStatusOpen,
+		model.OrderStatusPartiallyFilled:
+		return true
+	default:
+		return false
+	}
 }
 
 func validateOrderHistoryFilters(filters GetOrderHistoryRequest) error {
