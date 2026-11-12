@@ -23,6 +23,9 @@ var (
 	ErrOrderNotFound               = errors.New("order not found")
 	ErrOrderCancellationNotAllowed = errors.New("order cannot be cancelled in its current state")
 	ErrOrderCancellationConflict   = errors.New("order changed while cancellation was in progress")
+	ErrInvalidOrderModification    = errors.New("invalid order modification")
+	ErrOrderModificationNotAllowed = errors.New("order cannot be modified in its current state")
+	ErrOrderModificationConflict   = errors.New("order was modified concurrently")
 )
 
 const (
@@ -41,6 +44,7 @@ type OrderStore interface {
 	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
 	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
 	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, time.Time) (bool, error)
+	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, time.Time) (bool, error)
 }
 
 type OrderService struct {
@@ -70,6 +74,11 @@ type GetOrderHistoryRequest struct {
 	EndDate   *time.Time
 	Limit     int
 	Offset    int
+}
+
+type ModifyOrderRequest struct {
+	Quantity        *int64
+	LimitPricePaise *int64
 }
 
 // CreateOrder validates the request, applies user-scoped idempotency, and
@@ -233,6 +242,108 @@ func (s *OrderService) CancelOrder(
 		return nil, ErrOrderCancellationNotAllowed
 	}
 	return nil, ErrOrderCancellationConflict
+}
+
+// ModifyOrder changes a pending order's quantity and/or limit price. Orders
+// that may already have wallet reservations or matching activity are excluded
+// until those integrations can be updated atomically with the order.
+func (s *OrderService) ModifyOrder(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	request ModifyOrderRequest,
+) (*model.Order, error) {
+	if userID == uuid.Nil || orderID == uuid.Nil || expectedVersion <= 0 {
+		return nil, fmt.Errorf("%w: valid user ID, order ID, and expected version are required", ErrInvalidOrderModification)
+	}
+	if request.Quantity == nil && request.LimitPricePaise == nil {
+		return nil, fmt.Errorf("%w: at least one field must be changed", ErrInvalidOrderModification)
+	}
+	if request.Quantity != nil && *request.Quantity <= 0 {
+		return nil, fmt.Errorf("%w: quantity must be greater than zero", ErrInvalidOrderModification)
+	}
+	if request.LimitPricePaise != nil && *request.LimitPricePaise <= 0 {
+		return nil, fmt.Errorf("%w: limit price must be greater than zero paise", ErrInvalidOrderModification)
+	}
+
+	order, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load order for modification: %w", err)
+	}
+	if order.Status != model.OrderStatusPending {
+		return nil, ErrOrderModificationNotAllowed
+	}
+	if order.Version != expectedVersion {
+		return nil, ErrOrderModificationConflict
+	}
+	if request.LimitPricePaise != nil && order.Type != model.OrderTypeLimit {
+		return nil, fmt.Errorf("%w: only LIMIT orders can change limit price", ErrInvalidOrderModification)
+	}
+
+	newQuantity := order.Quantity
+	if request.Quantity != nil {
+		newQuantity = *request.Quantity
+	}
+	if newQuantity < order.FilledQuantity {
+		return nil, fmt.Errorf("%w: quantity cannot be less than filled quantity", ErrInvalidOrderModification)
+	}
+
+	newLimitPricePaise := copyInt64(order.LimitPricePaise)
+	if request.LimitPricePaise != nil {
+		newLimitPricePaise = copyInt64(request.LimitPricePaise)
+	}
+	if order.Type == model.OrderTypeMarket {
+		if newLimitPricePaise != nil {
+			return nil, fmt.Errorf("%w: MARKET orders cannot have a limit price", ErrInvalidOrderModification)
+		}
+	} else if newLimitPricePaise == nil || *newLimitPricePaise <= 0 {
+		return nil, fmt.Errorf("%w: LIMIT orders require a positive limit price", ErrInvalidOrderModification)
+	}
+
+	updatedAt := time.Now().UTC()
+	updated, err := s.orders.ModifyOrderIfVersion(
+		ctx,
+		userID,
+		orderID,
+		expectedVersion,
+		newQuantity,
+		newLimitPricePaise,
+		updatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("modify order: %w", err)
+	}
+	if updated {
+		order.Quantity = newQuantity
+		order.LimitPricePaise = newLimitPricePaise
+		order.UpdatedAt = updatedAt
+		order.Version++
+		return order, nil
+	}
+
+	current, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reload order after modification conflict: %w", err)
+	}
+	if current.Status != model.OrderStatusPending {
+		return nil, ErrOrderModificationNotAllowed
+	}
+	return nil, ErrOrderModificationConflict
+}
+
+func copyInt64(value *int64) *int64 {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 func isOrderCancellable(status model.OrderStatus) bool {

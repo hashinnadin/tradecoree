@@ -284,6 +284,38 @@ func (r *OrderRepository) CancelOrderIfVersion(
 	return result.RowsAffected == 1, nil
 }
 
+// ModifyOrderIfVersion updates only quantity and limit price while the order
+// remains PENDING at the expected version.
+func (r *OrderRepository) ModifyOrderIfVersion(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	quantity int64,
+	limitPricePaise *int64,
+	updatedAt time.Time,
+) (bool, error) {
+	result := r.db.WithContext(ctx).
+		Model(&model.Order{}).
+		Where(
+			"id = ? AND user_id = ? AND version = ? AND status = ?",
+			orderID,
+			userID,
+			expectedVersion,
+			model.OrderStatusPending,
+		).
+		Updates(map[string]interface{}{
+			"quantity":          quantity,
+			"limit_price_paise": limitPricePaise,
+			"updated_at":        updatedAt,
+			"version":           gorm.Expr("version + 1"),
+		})
+	if result.Error != nil {
+		return false, fmt.Errorf("modify order conditionally: %w", result.Error)
+	}
+	return result.RowsAffected == 1, nil
+}
+
 func isDuplicateOrderIdempotencyError(err error) bool {
 	var postgresErr *pgconn.PgError
 	return errors.As(err, &postgresErr) &&

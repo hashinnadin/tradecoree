@@ -26,6 +26,8 @@ type fakeOrderStore struct {
 	historyUserID       uuid.UUID
 	cancelErr           error
 	cancelConflictOrder *model.Order
+	modifyErr           error
+	modifyConflictOrder *model.Order
 	getOrderBarrier     chan struct{}
 	getOrderReady       chan struct{}
 	getOrderCalls       int
@@ -151,6 +153,42 @@ func (f *fakeOrderStore) CancelOrderIfVersion(
 		order.Status = model.OrderStatusCancelled
 		order.ClosedAt = &closedAt
 		order.UpdatedAt = closedAt
+		order.Version++
+		return true, nil
+	}
+	return false, nil
+}
+
+func (f *fakeOrderStore) ModifyOrderIfVersion(
+	_ context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	quantity int64,
+	limitPricePaise *int64,
+	updatedAt time.Time,
+) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.modifyErr != nil {
+		return false, f.modifyErr
+	}
+	for key, order := range f.orders {
+		if order.ID != orderID || order.UserID != userID {
+			continue
+		}
+		if f.modifyConflictOrder != nil {
+			copy := *f.modifyConflictOrder
+			f.orders[key] = &copy
+			f.modifyConflictOrder = nil
+			return false, nil
+		}
+		if order.Version != expectedVersion || order.Status != model.OrderStatusPending {
+			return false, nil
+		}
+		order.Quantity = quantity
+		order.LimitPricePaise = copyInt64(limitPricePaise)
+		order.UpdatedAt = updatedAt
 		order.Version++
 		return true, nil
 	}
@@ -531,6 +569,196 @@ func TestCancelOrderRepositoryErrors(t *testing.T) {
 			t.Fatalf("CancelOrder() error = %v, want wrapped update error", err)
 		}
 	})
+}
+
+func TestModifyOrderSuccessfully(t *testing.T) {
+	store := newFakeOrderStore()
+	oldPrice := int64(12345)
+	newPrice := int64(12500)
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "modify-success",
+		Symbol: "INFY", Side: model.OrderSideBuy, Type: model.OrderTypeLimit,
+		Status: model.OrderStatusPending, Quantity: 10, FilledQuantity: 0,
+		LimitPricePaise: &oldPrice, ReservedCashPaise: 0, Version: 4,
+	}
+	seedFakeOrder(store, order)
+	newQuantity := int64(15)
+
+	modified, err := NewOrderService(store).ModifyOrder(
+		context.Background(), order.UserID, order.ID, order.Version,
+		ModifyOrderRequest{Quantity: &newQuantity, LimitPricePaise: &newPrice},
+	)
+	if err != nil {
+		t.Fatalf("ModifyOrder() error = %v", err)
+	}
+	if modified.Quantity != newQuantity || modified.LimitPricePaise == nil || *modified.LimitPricePaise != newPrice {
+		t.Fatalf("modified values were not applied: %+v", modified)
+	}
+	if modified.Version != order.Version+1 || modified.Status != order.Status || modified.FilledQuantity != order.FilledQuantity ||
+		modified.Symbol != order.Symbol || modified.Side != order.Side || modified.Type != order.Type {
+		t.Fatalf("modification changed protected fields or missed version bump: %+v", modified)
+	}
+}
+
+func TestModifyOrderPreservesOmittedFields(t *testing.T) {
+	store := newFakeOrderStore()
+	price := int64(12345)
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "modify-quantity-only",
+		Symbol: "INFY", Side: model.OrderSideSell, Type: model.OrderTypeLimit,
+		Status: model.OrderStatusPending, Quantity: 10, FilledQuantity: 2,
+		LimitPricePaise: &price, Version: 1,
+	}
+	seedFakeOrder(store, order)
+	newQuantity := int64(12)
+
+	modified, err := NewOrderService(store).ModifyOrder(
+		context.Background(), order.UserID, order.ID, order.Version,
+		ModifyOrderRequest{Quantity: &newQuantity},
+	)
+	if err != nil {
+		t.Fatalf("ModifyOrder() error = %v", err)
+	}
+	if modified.Quantity != newQuantity || modified.LimitPricePaise == nil || *modified.LimitPricePaise != price || modified.FilledQuantity != 2 {
+		t.Fatalf("omitted or filled fields were not preserved: %+v", modified)
+	}
+}
+
+func TestModifyOrderRejectsInvalidInput(t *testing.T) {
+	zero, negative := int64(0), int64(-10)
+	validQuantity := int64(11)
+	tests := []struct {
+		name    string
+		userID  uuid.UUID
+		orderID uuid.UUID
+		version int64
+		request ModifyOrderRequest
+		order   *model.Order
+	}{
+		{name: "nil user", userID: uuid.Nil, orderID: uuid.New(), version: 1, request: ModifyOrderRequest{Quantity: &validQuantity}},
+		{name: "nil order", userID: uuid.New(), orderID: uuid.Nil, version: 1, request: ModifyOrderRequest{Quantity: &validQuantity}},
+		{name: "invalid expected version", userID: uuid.New(), orderID: uuid.New(), version: 0, request: ModifyOrderRequest{Quantity: &validQuantity}},
+		{name: "empty modification", userID: uuid.New(), orderID: uuid.New(), version: 1, request: ModifyOrderRequest{}},
+		{name: "zero quantity", userID: uuid.New(), orderID: uuid.New(), version: 1, request: ModifyOrderRequest{Quantity: &zero}},
+		{name: "negative quantity", userID: uuid.New(), orderID: uuid.New(), version: 1, request: ModifyOrderRequest{Quantity: &negative}},
+		{name: "zero limit price", userID: uuid.New(), orderID: uuid.New(), version: 1, request: ModifyOrderRequest{LimitPricePaise: &zero}},
+		{name: "negative limit price", userID: uuid.New(), orderID: uuid.New(), version: 1, request: ModifyOrderRequest{LimitPricePaise: &negative}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := newFakeOrderStore()
+			service := NewOrderService(store)
+			if _, err := service.ModifyOrder(context.Background(), test.userID, test.orderID, test.version, test.request); !errors.Is(err, ErrInvalidOrderModification) {
+				t.Fatalf("ModifyOrder() error = %v, want ErrInvalidOrderModification", err)
+			}
+		})
+	}
+
+	t.Run("market price cannot be modified", func(t *testing.T) {
+		store := newFakeOrderStore()
+		order := &model.Order{ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "market-price", Type: model.OrderTypeMarket, Status: model.OrderStatusPending, Quantity: 5, Version: 1}
+		seedFakeOrder(store, order)
+		price := int64(100)
+		if _, err := NewOrderService(store).ModifyOrder(context.Background(), order.UserID, order.ID, 1, ModifyOrderRequest{LimitPricePaise: &price}); !errors.Is(err, ErrInvalidOrderModification) {
+			t.Fatalf("ModifyOrder() error = %v, want ErrInvalidOrderModification", err)
+		}
+	})
+}
+
+func TestModifyOrderMissingAndWrongUser(t *testing.T) {
+	store := newFakeOrderStore()
+	service := NewOrderService(store)
+	userID, orderID := uuid.New(), uuid.New()
+	quantity := int64(6)
+	request := ModifyOrderRequest{Quantity: &quantity}
+	if _, err := service.ModifyOrder(context.Background(), userID, orderID, 1, request); !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("missing order error = %v, want ErrOrderNotFound", err)
+	}
+
+	order := &model.Order{ID: orderID, UserID: userID, IdempotencyKey: "modify-private", Status: model.OrderStatusPending, Quantity: 5, Version: 1}
+	seedFakeOrder(store, order)
+	if _, err := service.ModifyOrder(context.Background(), uuid.New(), orderID, 1, request); !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("wrong user's order error = %v, want ErrOrderNotFound", err)
+	}
+}
+
+func TestModifyOrderRejectsUnsafeStatuses(t *testing.T) {
+	statuses := []model.OrderStatus{
+		model.OrderStatusFilled, model.OrderStatusCancelled, model.OrderStatusRejected,
+		model.OrderStatusReserved, model.OrderStatusOpen, model.OrderStatusPartiallyFilled,
+	}
+	for _, status := range statuses {
+		t.Run(string(status), func(t *testing.T) {
+			store := newFakeOrderStore()
+			order := &model.Order{
+				ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "modify-" + string(status),
+				Status: status, Quantity: 10, FilledQuantity: 2, Version: 1,
+			}
+			seedFakeOrder(store, order)
+			quantity := int64(12)
+			if _, err := NewOrderService(store).ModifyOrder(context.Background(), order.UserID, order.ID, 1, ModifyOrderRequest{Quantity: &quantity}); !errors.Is(err, ErrOrderModificationNotAllowed) {
+				t.Fatalf("ModifyOrder() error = %v, want ErrOrderModificationNotAllowed", err)
+			}
+		})
+	}
+}
+
+func TestModifyOrderCannotReduceBelowFilledQuantity(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "modify-filled-quantity",
+		Type: model.OrderTypeMarket, Status: model.OrderStatusPending,
+		Quantity: 10, FilledQuantity: 4, Version: 1,
+	}
+	seedFakeOrder(store, order)
+	newQuantity := int64(3)
+	if _, err := NewOrderService(store).ModifyOrder(context.Background(), order.UserID, order.ID, 1, ModifyOrderRequest{Quantity: &newQuantity}); !errors.Is(err, ErrInvalidOrderModification) {
+		t.Fatalf("ModifyOrder() error = %v, want ErrInvalidOrderModification", err)
+	}
+}
+
+func TestModifyOrderDetectsConcurrentModification(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "modify-race",
+		Type: model.OrderTypeMarket, Status: model.OrderStatusPending,
+		Quantity: 10, Version: 1,
+	}
+	seedFakeOrder(store, order)
+	concurrent := *order
+	concurrent.Quantity = 14
+	concurrent.Version = 2
+	store.modifyConflictOrder = &concurrent
+	requestedQuantity := int64(20)
+
+	if _, err := NewOrderService(store).ModifyOrder(
+		context.Background(), order.UserID, order.ID, order.Version,
+		ModifyOrderRequest{Quantity: &requestedQuantity},
+	); !errors.Is(err, ErrOrderModificationConflict) {
+		t.Fatalf("ModifyOrder() error = %v, want ErrOrderModificationConflict", err)
+	}
+	current, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Quantity != 14 || current.Version != 2 {
+		t.Fatalf("concurrent modification was overwritten: %+v", current)
+	}
+}
+
+func TestModifyOrderRepositoryErrors(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "modify-db-error",
+		Type: model.OrderTypeMarket, Status: model.OrderStatusPending,
+		Quantity: 10, Version: 1,
+	}
+	seedFakeOrder(store, order)
+	store.modifyErr = errors.New("update failed")
+	quantity := int64(12)
+	if _, err := NewOrderService(store).ModifyOrder(context.Background(), order.UserID, order.ID, 1, ModifyOrderRequest{Quantity: &quantity}); err == nil || !errors.Is(err, store.modifyErr) {
+		t.Fatalf("ModifyOrder() error = %v, want wrapped repository error", err)
+	}
 }
 
 func TestGetOrder(t *testing.T) {
