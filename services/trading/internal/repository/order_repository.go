@@ -10,10 +10,12 @@ import (
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
 	ErrDuplicateOrderIdempotencyKey = errors.New("order idempotency key already exists for user")
+	ErrDuplicateExecutionID         = errors.New("execution ID already exists with different details")
 	ErrOrderVersionConflict         = errors.New("order was updated by another operation")
 )
 
@@ -365,6 +367,148 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 		return false, fmt.Errorf("modify order conditionally: %w", result.Error)
 	}
 	return result.RowsAffected == 1, nil
+}
+
+type FillOrderUpdater func(order *model.Order, priorFills []model.Fill) error
+
+// RecordFill locks the order, deduplicates the execution, and commits the fill
+// with its order aggregate update in one database transaction.
+func (r *OrderRepository) RecordFill(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	fill *model.Fill,
+	updateOrder FillOrderUpdater,
+) (*model.Order, bool, error) {
+	if fill == nil {
+		return nil, false, errors.New("fill cannot be nil")
+	}
+	if updateOrder == nil {
+		return nil, false, errors.New("fill order updater is required")
+	}
+	if fill.OrderID != orderID {
+		return nil, false, errors.New("fill order ID does not match target order")
+	}
+
+	var resultingOrder *model.Order
+	created := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order model.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND user_id = ?", orderID, userID).
+			First(&order).Error; err != nil {
+			return err
+		}
+
+		var existing model.Fill
+		err := tx.Where("execution_id = ?", fill.ExecutionID).First(&existing).Error
+		if err == nil {
+			if !sameExecution(&existing, fill) {
+				return ErrDuplicateExecutionID
+			}
+			resultingOrder = &order
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("check duplicate execution: %w", err)
+		}
+
+		var priorFills []model.Fill
+		if err := tx.Where("order_id = ?", orderID).Find(&priorFills).Error; err != nil {
+			return fmt.Errorf("load prior fills: %w", err)
+		}
+		originalStatus := order.Status
+		originalVersion := order.Version
+		if err := updateOrder(&order, priorFills); err != nil {
+			return err
+		}
+		if err := model.ValidateOrderStatusTransition(originalStatus, order.Status); err != nil {
+			return err
+		}
+		if order.Version != originalVersion {
+			return errors.New("fill updater must not change order version")
+		}
+
+		if err := tx.Create(fill).Error; err != nil {
+			return fmt.Errorf("create fill: %w", err)
+		}
+
+		updatedAt := fill.ExecutedAt.UTC()
+		updates := map[string]interface{}{
+			"filled_quantity":          order.FilledQuantity,
+			"average_fill_price_paise": order.AverageFillPricePaise,
+			"status":                   order.Status,
+			"updated_at":               updatedAt,
+			"version":                  gorm.Expr("version + 1"),
+		}
+		if order.Status == model.OrderStatusFilled {
+			updates["closed_at"] = updatedAt
+		}
+		result := tx.Model(&model.Order{}).
+			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, originalVersion, originalStatus).
+			Updates(updates)
+		if result.Error != nil {
+			return fmt.Errorf("update order after fill: %w", result.Error)
+		}
+		if result.RowsAffected != 1 {
+			return ErrOrderVersionConflict
+		}
+
+		order.Version = originalVersion + 1
+		order.UpdatedAt = updatedAt
+		if order.Status == model.OrderStatusFilled {
+			order.ClosedAt = &updatedAt
+		}
+		resultingOrder = &order
+		created = true
+		return nil
+	})
+	if err != nil {
+		if isDuplicateExecutionConstraint(err) {
+			return r.resolveDuplicateFill(ctx, userID, fill)
+		}
+		return nil, false, fmt.Errorf("record fill transaction: %w", err)
+	}
+
+	return resultingOrder, created, nil
+}
+
+func (r *OrderRepository) resolveDuplicateFill(
+	ctx context.Context,
+	userID uuid.UUID,
+	requested *model.Fill,
+) (*model.Order, bool, error) {
+	var existing model.Fill
+	if err := r.db.WithContext(ctx).Where("execution_id = ?", requested.ExecutionID).First(&existing).Error; err != nil {
+		return nil, false, fmt.Errorf("resolve duplicate execution: %w", err)
+	}
+	if !sameExecution(&existing, requested) {
+		return nil, false, ErrDuplicateExecutionID
+	}
+	var order model.Order
+	if err := r.db.WithContext(ctx).
+		Where("id = ? AND user_id = ?", existing.OrderID, userID).
+		First(&order).Error; err != nil {
+		return nil, false, fmt.Errorf("load order for duplicate execution: %w", err)
+	}
+	return &order, false, nil
+}
+
+func sameExecution(existing, requested *model.Fill) bool {
+	return existing.ExecutionID == requested.ExecutionID &&
+		existing.OrderID == requested.OrderID &&
+		existing.Quantity == requested.Quantity &&
+		existing.PricePaise == requested.PricePaise
+}
+
+func isDuplicateExecutionConstraint(err error) bool {
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	var postgresErr *pgconn.PgError
+	return errors.As(err, &postgresErr) &&
+		postgresErr.Code == "23505" &&
+		postgresErr.ConstraintName == "fills_execution_id_key"
 }
 
 func isDuplicateOrderIdempotencyError(err error) bool {

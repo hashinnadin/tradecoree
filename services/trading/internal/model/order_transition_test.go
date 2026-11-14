@@ -19,6 +19,7 @@ func TestValidateOrderStatusTransitionAllowsDefinedTransitions(t *testing.T) {
 		{OrderStatusOpen, OrderStatusPartiallyFilled},
 		{OrderStatusOpen, OrderStatusFilled},
 		{OrderStatusOpen, OrderStatusCancelled},
+		{OrderStatusPartiallyFilled, OrderStatusPartiallyFilled},
 		{OrderStatusPartiallyFilled, OrderStatusFilled},
 		{OrderStatusPartiallyFilled, OrderStatusCancelled},
 	}

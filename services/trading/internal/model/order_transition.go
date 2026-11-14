@@ -24,8 +24,9 @@ var allowedOrderStatusTransitions = map[OrderStatus]map[OrderStatus]struct{}{
 		OrderStatusCancelled:       {},
 	},
 	OrderStatusPartiallyFilled: {
-		OrderStatusFilled:    {},
-		OrderStatusCancelled: {},
+		OrderStatusPartiallyFilled: {},
+		OrderStatusFilled:          {},
+		OrderStatusCancelled:       {},
 	},
 }
 

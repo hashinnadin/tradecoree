@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"time"
 
@@ -17,16 +18,20 @@ import (
 )
 
 var (
-	ErrInvalidOrderInput           = errors.New("invalid order input")
-	ErrInvalidOrderHistory         = errors.New("invalid order history filters")
-	ErrIdempotencyConflict         = errors.New("idempotency key was already used for a different order")
-	ErrOrderNotFound               = errors.New("order not found")
-	ErrOrderCancellationNotAllowed = errors.New("order cannot be cancelled in its current state")
-	ErrOrderCancellationConflict   = errors.New("order changed while cancellation was in progress")
-	ErrInvalidOrderModification    = errors.New("invalid order modification")
-	ErrOrderModificationNotAllowed = errors.New("order cannot be modified in its current state")
-	ErrOrderModificationConflict   = errors.New("order was modified concurrently")
-	ErrOrderTransitionConflict     = errors.New("order status changed concurrently")
+	ErrInvalidOrderInput            = errors.New("invalid order input")
+	ErrInvalidOrderHistory          = errors.New("invalid order history filters")
+	ErrIdempotencyConflict          = errors.New("idempotency key was already used for a different order")
+	ErrOrderNotFound                = errors.New("order not found")
+	ErrOrderCancellationNotAllowed  = errors.New("order cannot be cancelled in its current state")
+	ErrOrderCancellationConflict    = errors.New("order changed while cancellation was in progress")
+	ErrInvalidOrderModification     = errors.New("invalid order modification")
+	ErrOrderModificationNotAllowed  = errors.New("order cannot be modified in its current state")
+	ErrOrderModificationConflict    = errors.New("order was modified concurrently")
+	ErrOrderTransitionConflict      = errors.New("order status changed concurrently")
+	ErrInvalidExecution             = errors.New("invalid execution")
+	ErrOrderNotExecutable           = errors.New("order is not executable")
+	ErrExecutionIDConflict          = errors.New("execution ID was already used for different details")
+	ErrExecutionHistoryInconsistent = errors.New("order fill history is inconsistent")
 )
 
 const (
@@ -37,6 +42,7 @@ const (
 var (
 	validSymbolPattern         = regexp.MustCompile(`^[A-Z0-9][A-Z0-9.&-]{0,19}$`)
 	validIdempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,100}$`)
+	validExecutionIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,100}$`)
 )
 
 type OrderStore interface {
@@ -47,6 +53,7 @@ type OrderStore interface {
 	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, time.Time) (bool, error)
 	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, time.Time) (bool, error)
 	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus, time.Time, *time.Time) (bool, error)
+	RecordFill(context.Context, uuid.UUID, uuid.UUID, *model.Fill, repository.FillOrderUpdater) (*model.Order, bool, error)
 }
 
 type OrderService struct {
@@ -81,6 +88,14 @@ type GetOrderHistoryRequest struct {
 type ModifyOrderRequest struct {
 	Quantity        *int64
 	LimitPricePaise *int64
+}
+
+type RecordExecutionRequest struct {
+	UserID      uuid.UUID
+	OrderID     uuid.UUID
+	ExecutionID string
+	Quantity    int64
+	PricePaise  int64
 }
 
 // CreateOrder validates the request, applies user-scoped idempotency, and
@@ -401,6 +416,160 @@ func (s *OrderService) ModifyOrder(
 		return nil, ErrOrderModificationNotAllowed
 	}
 	return nil, ErrOrderModificationConflict
+}
+
+// RecordExecution persists one fill and updates its order atomically.
+func (s *OrderService) RecordExecution(
+	ctx context.Context,
+	request RecordExecutionRequest,
+) (*model.Order, error) {
+	if request.UserID == uuid.Nil || request.OrderID == uuid.Nil {
+		return nil, fmt.Errorf("%w: valid user and order IDs are required", ErrInvalidExecution)
+	}
+	if !validExecutionIDPattern.MatchString(request.ExecutionID) {
+		return nil, fmt.Errorf("%w: execution ID must be 1-100 letters, digits, or ._:- characters", ErrInvalidExecution)
+	}
+	if request.Quantity <= 0 {
+		return nil, fmt.Errorf("%w: execution quantity must be greater than zero", ErrInvalidExecution)
+	}
+	if request.PricePaise <= 0 {
+		return nil, fmt.Errorf("%w: execution price must be greater than zero paise", ErrInvalidExecution)
+	}
+
+	fill := &model.Fill{
+		ExecutionID: request.ExecutionID,
+		OrderID:     request.OrderID,
+		Quantity:    request.Quantity,
+		PricePaise:  request.PricePaise,
+		ExecutedAt:  time.Now().UTC(),
+	}
+	order, _, err := s.orders.RecordFill(ctx, request.UserID, request.OrderID, fill,
+		func(order *model.Order, priorFills []model.Fill) error {
+			if order.Status != model.OrderStatusOpen && order.Status != model.OrderStatusPartiallyFilled {
+				return ErrOrderNotExecutable
+			}
+			if order.Side != model.OrderSideBuy && order.Side != model.OrderSideSell {
+				return fmt.Errorf("%w: order side is invalid", ErrInvalidExecution)
+			}
+			if order.Type == model.OrderTypeLimit {
+				if order.LimitPricePaise == nil || *order.LimitPricePaise <= 0 {
+					return fmt.Errorf("%w: LIMIT order has no valid limit price", ErrInvalidExecution)
+				}
+				if (order.Side == model.OrderSideBuy && request.PricePaise > *order.LimitPricePaise) ||
+					(order.Side == model.OrderSideSell && request.PricePaise < *order.LimitPricePaise) {
+					return fmt.Errorf("%w: execution price violates the order limit", ErrInvalidExecution)
+				}
+			} else if order.Type != model.OrderTypeMarket {
+				return fmt.Errorf("%w: order type is invalid", ErrInvalidExecution)
+			}
+
+			filledQuantity, averagePrice, err := calculateWeightedAverageFillPrice(
+				order.ID,
+				order.FilledQuantity,
+				order.AverageFillPricePaise,
+				priorFills,
+				request.Quantity,
+				request.PricePaise,
+				order.Quantity,
+			)
+			if err != nil {
+				return err
+			}
+			order.FilledQuantity = filledQuantity
+			order.AverageFillPricePaise = &averagePrice
+			if filledQuantity == order.Quantity {
+				order.Status = model.OrderStatusFilled
+			} else {
+				order.Status = model.OrderStatusPartiallyFilled
+			}
+			return nil
+		},
+	)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if errors.Is(err, repository.ErrDuplicateExecutionID) {
+		return nil, ErrExecutionIDConflict
+	}
+	if err != nil {
+		return nil, fmt.Errorf("record execution: %w", err)
+	}
+	return order, nil
+}
+
+func calculateWeightedAverageFillPrice(
+	orderID uuid.UUID,
+	filledQuantity int64,
+	storedAverage *int64,
+	priorFills []model.Fill,
+	executionQuantity int64,
+	executionPricePaise int64,
+	orderQuantity int64,
+) (int64, int64, error) {
+	if filledQuantity < 0 || orderQuantity <= 0 || filledQuantity > orderQuantity {
+		return 0, 0, ErrExecutionHistoryInconsistent
+	}
+
+	totalQuantity := new(big.Int)
+	totalNotional := new(big.Int)
+	for _, fill := range priorFills {
+		if fill.OrderID != orderID || fill.Quantity <= 0 || fill.PricePaise <= 0 {
+			return 0, 0, ErrExecutionHistoryInconsistent
+		}
+		quantity := big.NewInt(fill.Quantity)
+		price := big.NewInt(fill.PricePaise)
+		totalQuantity.Add(totalQuantity, quantity)
+		totalNotional.Add(totalNotional, new(big.Int).Mul(quantity, price))
+	}
+	if !totalQuantity.IsInt64() || totalQuantity.Int64() != filledQuantity {
+		return 0, 0, ErrExecutionHistoryInconsistent
+	}
+	if filledQuantity == 0 {
+		if storedAverage != nil || len(priorFills) != 0 {
+			return 0, 0, ErrExecutionHistoryInconsistent
+		}
+	} else if storedAverage == nil || *storedAverage <= 0 {
+		return 0, 0, ErrExecutionHistoryInconsistent
+	} else {
+		priorAverage, ok := roundedWeightedAverage(totalNotional, totalQuantity)
+		if !ok || priorAverage != *storedAverage {
+			return 0, 0, ErrExecutionHistoryInconsistent
+		}
+	}
+
+	remaining := orderQuantity - filledQuantity
+	if executionQuantity > remaining {
+		return 0, 0, fmt.Errorf("%w: execution exceeds remaining order quantity", ErrInvalidExecution)
+	}
+	newFilledQuantity := filledQuantity + executionQuantity
+	newTotalQuantity := new(big.Int).Add(totalQuantity, big.NewInt(executionQuantity))
+	if !newTotalQuantity.IsInt64() || newTotalQuantity.Int64() != newFilledQuantity {
+		return 0, 0, ErrExecutionHistoryInconsistent
+	}
+	totalNotional.Add(totalNotional, new(big.Int).Mul(big.NewInt(executionQuantity), big.NewInt(executionPricePaise)))
+
+	// Round the exact weighted average to the nearest paise, with half values
+	// rounded upward. Prior Fill rows are used so earlier rounding is not reused.
+	average, ok := roundedWeightedAverage(totalNotional, newTotalQuantity)
+	if !ok {
+		return 0, 0, ErrExecutionHistoryInconsistent
+	}
+	return newFilledQuantity, average, nil
+}
+
+func roundedWeightedAverage(totalNotional, totalQuantity *big.Int) (int64, bool) {
+	if totalQuantity.Sign() <= 0 {
+		return 0, false
+	}
+	numerator := new(big.Int).Add(
+		new(big.Int).Set(totalNotional),
+		new(big.Int).Rsh(new(big.Int).Set(totalQuantity), 1),
+	)
+	average := new(big.Int).Quo(numerator, totalQuantity)
+	if !average.IsInt64() || average.Sign() <= 0 {
+		return 0, false
+	}
+	return average.Int64(), true
 }
 
 func copyInt64(value *int64) *int64 {

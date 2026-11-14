@@ -17,6 +17,7 @@ import (
 type fakeOrderStore struct {
 	mu                      sync.Mutex
 	orders                  map[string]*model.Order
+	fills                   map[string]*model.Fill
 	createErr               error
 	lookupErr               error
 	getOrderErr             error
@@ -30,6 +31,7 @@ type fakeOrderStore struct {
 	modifyConflictOrder     *model.Order
 	transitionErr           error
 	transitionConflictOrder *model.Order
+	recordFillErr           error
 	getOrderBarrier         chan struct{}
 	getOrderReady           chan struct{}
 	getOrderCalls           int
@@ -39,7 +41,10 @@ type fakeOrderStore struct {
 }
 
 func newFakeOrderStore() *fakeOrderStore {
-	return &fakeOrderStore{orders: make(map[string]*model.Order)}
+	return &fakeOrderStore{
+		orders: make(map[string]*model.Order),
+		fills:  make(map[string]*model.Fill),
+	}
 }
 
 func (f *fakeOrderStore) CreateOrder(_ context.Context, order *model.Order) error {
@@ -233,10 +238,70 @@ func (f *fakeOrderStore) TransitionOrderIfVersion(
 		order.UpdatedAt = updatedAt
 		if closedAt != nil {
 			order.ClosedAt = closedAt
+		} else if to == model.OrderStatusFilled {
+			order.ClosedAt = &updatedAt
 		}
 		return true, nil
 	}
 	return false, nil
+}
+
+func (f *fakeOrderStore) RecordFill(
+	_ context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	fill *model.Fill,
+	updateOrder repository.FillOrderUpdater,
+) (*model.Order, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var current *model.Order
+	var orderKey string
+	for key, order := range f.orders {
+		if order.ID == orderID && order.UserID == userID {
+			current = order
+			orderKey = key
+			break
+		}
+	}
+	if current == nil {
+		return nil, false, gorm.ErrRecordNotFound
+	}
+	if existing, ok := f.fills[fill.ExecutionID]; ok {
+		if existing.OrderID != fill.OrderID || existing.Quantity != fill.Quantity || existing.PricePaise != fill.PricePaise {
+			return nil, false, repository.ErrDuplicateExecutionID
+		}
+		copy := *current
+		return &copy, false, nil
+	}
+
+	prior := make([]model.Fill, 0)
+	for _, storedFill := range f.fills {
+		if storedFill.OrderID == orderID {
+			prior = append(prior, *storedFill)
+		}
+	}
+	updated := *current
+	if err := updateOrder(&updated, prior); err != nil {
+		return nil, false, err
+	}
+	if f.recordFillErr != nil {
+		return nil, false, f.recordFillErr
+	}
+	updated.UpdatedAt = fill.ExecutedAt.UTC()
+	updated.Version++
+	if updated.Status == model.OrderStatusFilled {
+		closedAt := fill.ExecutedAt.UTC()
+		updated.ClosedAt = &closedAt
+	}
+	if fill.ID == uuid.Nil {
+		fill.ID = uuid.New()
+	}
+	storedFill := *fill
+	f.fills[fill.ExecutionID] = &storedFill
+	f.orders[orderKey] = &updated
+	result := updated
+	return &result, true, nil
 }
 
 func (f *fakeOrderStore) GetOrderHistory(
@@ -819,6 +884,7 @@ func TestTransitionOrderAllowsEveryDefinedTransition(t *testing.T) {
 		{model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
 		{model.OrderStatusOpen, model.OrderStatusFilled},
 		{model.OrderStatusOpen, model.OrderStatusCancelled},
+		{model.OrderStatusPartiallyFilled, model.OrderStatusPartiallyFilled},
 		{model.OrderStatusPartiallyFilled, model.OrderStatusFilled},
 		{model.OrderStatusPartiallyFilled, model.OrderStatusCancelled},
 	}
@@ -904,6 +970,249 @@ func TestTransitionOrderRepositoryError(t *testing.T) {
 	store.transitionErr = errors.New("update failed")
 	if _, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusReserved); err == nil || !errors.Is(err, store.transitionErr) {
 		t.Fatalf("TransitionOrder() error = %v, want wrapped repository error", err)
+	}
+}
+
+func openExecutionOrder(quantity int64) *model.Order {
+	return &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: uuid.NewString(),
+		Symbol: "INFY", Side: model.OrderSideBuy, Type: model.OrderTypeMarket,
+		Status: model.OrderStatusOpen, Quantity: quantity, Version: 1,
+	}
+}
+
+func TestRecordExecutionFullFill(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(10)
+	seedFakeOrder(store, order)
+
+	result, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+		UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-full-1", Quantity: 10, PricePaise: 12500,
+	})
+	if err != nil {
+		t.Fatalf("RecordExecution() error = %v", err)
+	}
+	if result.Status != model.OrderStatusFilled || result.FilledQuantity != 10 || result.Version != 2 || result.ClosedAt == nil {
+		t.Fatalf("unexpected full fill result: %+v", result)
+	}
+	if result.AverageFillPricePaise == nil || *result.AverageFillPricePaise != 12500 || len(store.fills) != 1 {
+		t.Fatalf("fill average or history incorrect: order=%+v fills=%d", result, len(store.fills))
+	}
+}
+
+func TestRecordExecutionPartialFill(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(10)
+	seedFakeOrder(store, order)
+
+	result, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+		UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-partial-1", Quantity: 4, PricePaise: 20001,
+	})
+	if err != nil {
+		t.Fatalf("RecordExecution() error = %v", err)
+	}
+	if result.Status != model.OrderStatusPartiallyFilled || result.FilledQuantity != 4 || result.AverageFillPricePaise == nil || *result.AverageFillPricePaise != 20001 {
+		t.Fatalf("unexpected partial fill result: %+v", result)
+	}
+}
+
+func TestRecordExecutionMultiplePartialFillsAndExactWeightedAverage(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(3)
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+
+	prices := []int64{100, 101, 100}
+	for i, price := range prices {
+		result, err := service.RecordExecution(context.Background(), RecordExecutionRequest{
+			UserID: order.UserID, OrderID: order.ID, ExecutionID: fmt.Sprintf("exec-multi-%d", i+1), Quantity: 1, PricePaise: price,
+		})
+		if err != nil {
+			t.Fatalf("fill %d: RecordExecution() error = %v", i+1, err)
+		}
+		if i < 2 && result.Status != model.OrderStatusPartiallyFilled {
+			t.Fatalf("fill %d status = %s, want PARTIALLY_FILLED", i+1, result.Status)
+		}
+		if i == 2 && result.Status != model.OrderStatusFilled {
+			t.Fatalf("final status = %s, want FILLED", result.Status)
+		}
+	}
+	finalOrder, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalOrder.FilledQuantity != 3 || finalOrder.AverageFillPricePaise == nil || *finalOrder.AverageFillPricePaise != 100 {
+		t.Fatalf("exact average from all fills = %+v, want filled=3 average=100", finalOrder)
+	}
+}
+
+func TestRecordExecutionDuplicateIsIdempotent(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(3)
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+	request := RecordExecutionRequest{
+		UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-duplicate", Quantity: 3, PricePaise: 9000,
+	}
+
+	first, err := service.RecordExecution(context.Background(), request)
+	if err != nil {
+		t.Fatalf("first RecordExecution() error = %v", err)
+	}
+	second, err := service.RecordExecution(context.Background(), request)
+	if err != nil {
+		t.Fatalf("duplicate RecordExecution() error = %v", err)
+	}
+	if first.Version != second.Version || second.Status != model.OrderStatusFilled || second.FilledQuantity != 3 || len(store.fills) != 1 {
+		t.Fatalf("duplicate execution changed order or history: first=%+v second=%+v fills=%d", first, second, len(store.fills))
+	}
+
+	request.Quantity++
+	if _, err := service.RecordExecution(context.Background(), request); !errors.Is(err, ErrExecutionIDConflict) {
+		t.Fatalf("execution ID reuse error = %v, want ErrExecutionIDConflict", err)
+	}
+}
+
+func TestRecordExecutionRejectsInvalidQuantityAndPrice(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(10)
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+	for _, request := range []RecordExecutionRequest{
+		{UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-zero-qty", Quantity: 0, PricePaise: 100},
+		{UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-negative-qty", Quantity: -1, PricePaise: 100},
+		{UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-zero-price", Quantity: 1, PricePaise: 0},
+		{UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-negative-price", Quantity: 1, PricePaise: -1},
+	} {
+		if _, err := service.RecordExecution(context.Background(), request); !errors.Is(err, ErrInvalidExecution) {
+			t.Errorf("RecordExecution(%+v) error = %v, want ErrInvalidExecution", request, err)
+		}
+	}
+}
+
+func TestRecordExecutionRejectsInvalidIDAndStatus(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(10)
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+	missingRequest := RecordExecutionRequest{
+		UserID: uuid.New(), OrderID: uuid.New(), ExecutionID: "exec-order-missing", Quantity: 1, PricePaise: 100,
+	}
+	if _, err := service.RecordExecution(context.Background(), missingRequest); !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("missing order error = %v, want ErrOrderNotFound", err)
+	}
+
+	base := RecordExecutionRequest{UserID: order.UserID, OrderID: order.ID, ExecutionID: "bad execution ID", Quantity: 1, PricePaise: 100}
+	if _, err := service.RecordExecution(context.Background(), base); !errors.Is(err, ErrInvalidExecution) {
+		t.Fatalf("invalid execution ID error = %v", err)
+	}
+
+	order.Status = model.OrderStatusPending
+	seedFakeOrder(store, order)
+	base.ExecutionID = "exec-pending"
+	if _, err := service.RecordExecution(context.Background(), base); !errors.Is(err, ErrOrderNotExecutable) {
+		t.Fatalf("pending order error = %v, want ErrOrderNotExecutable", err)
+	}
+}
+
+func TestRecordExecutionRejectsExceedingRemainingQuantity(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(5)
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+	request := RecordExecutionRequest{UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-too-large", Quantity: 6, PricePaise: 100}
+	if _, err := service.RecordExecution(context.Background(), request); !errors.Is(err, ErrInvalidExecution) {
+		t.Fatalf("excess execution error = %v, want ErrInvalidExecution", err)
+	}
+	if len(store.fills) != 0 {
+		t.Fatal("excess execution was recorded")
+	}
+}
+
+func TestRecordExecutionEnforcesLimitPriceAndSide(t *testing.T) {
+	store := newFakeOrderStore()
+	limit := int64(1000)
+	order := openExecutionOrder(5)
+	order.Type = model.OrderTypeLimit
+	order.LimitPricePaise = &limit
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+	request := RecordExecutionRequest{UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-over-buy-limit", Quantity: 1, PricePaise: 1001}
+	if _, err := service.RecordExecution(context.Background(), request); !errors.Is(err, ErrInvalidExecution) {
+		t.Fatalf("BUY limit violation error = %v", err)
+	}
+	order.Side = model.OrderSideSell
+	seedFakeOrder(store, order)
+	request.ExecutionID = "exec-under-sell-limit"
+	request.PricePaise = 999
+	if _, err := service.RecordExecution(context.Background(), request); !errors.Is(err, ErrInvalidExecution) {
+		t.Fatalf("SELL limit violation error = %v", err)
+	}
+}
+
+func TestRecordExecutionConcurrentAttemptsCannotOverfill(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(10)
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+	start := make(chan struct{})
+	type result struct {
+		order *model.Order
+		err   error
+	}
+	results := make(chan result, 2)
+	for i := range 2 {
+		go func(i int) {
+			<-start
+			updated, err := service.RecordExecution(context.Background(), RecordExecutionRequest{
+				UserID: order.UserID, OrderID: order.ID,
+				ExecutionID: fmt.Sprintf("exec-race-%d", i), Quantity: 7, PricePaise: 100,
+			})
+			results <- result{order: updated, err: err}
+		}(i)
+	}
+	close(start)
+
+	successes, failures := 0, 0
+	for range 2 {
+		got := <-results
+		if got.err == nil {
+			successes++
+		} else if errors.Is(got.err, ErrInvalidExecution) {
+			failures++
+		} else {
+			t.Fatalf("unexpected concurrent execution error: %v", got.err)
+		}
+	}
+	if successes != 1 || failures != 1 || len(store.fills) != 1 {
+		t.Fatalf("successes=%d failures=%d fills=%d, want 1/1/1", successes, failures, len(store.fills))
+	}
+	current, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.FilledQuantity != 7 {
+		t.Fatalf("concurrent fills overfilled order: %d", current.FilledQuantity)
+	}
+}
+
+func TestRecordExecutionTransactionFailureLeavesStateUnchanged(t *testing.T) {
+	store := newFakeOrderStore()
+	order := openExecutionOrder(5)
+	seedFakeOrder(store, order)
+	store.recordFillErr = errors.New("simulated transaction failure")
+	_, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+		UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-db-failure", Quantity: 2, PricePaise: 100,
+	})
+	if err == nil || !errors.Is(err, store.recordFillErr) {
+		t.Fatalf("RecordExecution() error = %v, want transaction error", err)
+	}
+	current, getErr := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if current.FilledQuantity != 0 || current.Version != order.Version || len(store.fills) != 0 {
+		t.Fatalf("failed transaction changed order or fill history: order=%+v fills=%d", current, len(store.fills))
 	}
 }
 
