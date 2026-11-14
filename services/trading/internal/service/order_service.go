@@ -26,6 +26,7 @@ var (
 	ErrInvalidOrderModification    = errors.New("invalid order modification")
 	ErrOrderModificationNotAllowed = errors.New("order cannot be modified in its current state")
 	ErrOrderModificationConflict   = errors.New("order was modified concurrently")
+	ErrOrderTransitionConflict     = errors.New("order status changed concurrently")
 )
 
 const (
@@ -45,6 +46,7 @@ type OrderStore interface {
 	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
 	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, time.Time) (bool, error)
 	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, time.Time) (bool, error)
+	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus, time.Time, *time.Time) (bool, error)
 }
 
 type OrderService struct {
@@ -244,6 +246,69 @@ func (s *OrderService) CancelOrder(
 	return nil, ErrOrderCancellationConflict
 }
 
+// TransitionOrder applies a valid status transition using the order's version
+// as a compare-and-set guard.
+func (s *OrderService) TransitionOrder(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	to model.OrderStatus,
+) (*model.Order, error) {
+	if userID == uuid.Nil || orderID == uuid.Nil || expectedVersion <= 0 {
+		return nil, fmt.Errorf("%w: valid user ID, order ID, and expected version are required", ErrInvalidOrderInput)
+	}
+
+	order, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrOrderNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load order for status transition: %w", err)
+	}
+	if order.Version != expectedVersion {
+		return nil, ErrOrderTransitionConflict
+	}
+	if err := model.ValidateOrderStatusTransition(order.Status, to); err != nil {
+		return nil, err
+	}
+
+	updatedAt := time.Now().UTC()
+	var closedAt *time.Time
+	if model.IsTerminalOrderStatus(to) {
+		closedAt = &updatedAt
+	}
+	updated, err := s.orders.TransitionOrderIfVersion(
+		ctx,
+		userID,
+		orderID,
+		expectedVersion,
+		order.Status,
+		to,
+		updatedAt,
+		closedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("transition order status: %w", err)
+	}
+	if !updated {
+		if _, err := s.orders.GetOrderByUserID(ctx, orderID, userID); errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrOrderNotFound
+		} else if err != nil {
+			return nil, fmt.Errorf("reload order after transition conflict: %w", err)
+		}
+		return nil, ErrOrderTransitionConflict
+	}
+
+	order.Status = to
+	order.Version++
+	order.UpdatedAt = updatedAt
+	if closedAt != nil {
+		order.ClosedAt = closedAt
+	}
+	return order, nil
+}
+
 // ModifyOrder changes a pending order's quantity and/or limit price. Orders
 // that may already have wallet reservations or matching activity are excluded
 // until those integrations can be updated atomically with the order.
@@ -347,13 +412,7 @@ func copyInt64(value *int64) *int64 {
 }
 
 func isOrderCancellable(status model.OrderStatus) bool {
-	switch status {
-	case model.OrderStatusPending, model.OrderStatusReserved, model.OrderStatusOpen,
-		model.OrderStatusPartiallyFilled:
-		return true
-	default:
-		return false
-	}
+	return model.ValidateOrderStatusTransition(status, model.OrderStatusCancelled) == nil
 }
 
 func validateOrderHistoryFilters(filters GetOrderHistoryRequest) error {

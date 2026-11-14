@@ -15,25 +15,27 @@ import (
 )
 
 type fakeOrderStore struct {
-	mu                  sync.Mutex
-	orders              map[string]*model.Order
-	createErr           error
-	lookupErr           error
-	getOrderErr         error
-	historyErr          error
-	historyResult       []model.Order
-	historyFilter       repository.OrderHistoryFilter
-	historyUserID       uuid.UUID
-	cancelErr           error
-	cancelConflictOrder *model.Order
-	modifyErr           error
-	modifyConflictOrder *model.Order
-	getOrderBarrier     chan struct{}
-	getOrderReady       chan struct{}
-	getOrderCalls       int
-	lookupBarrier       chan struct{}
-	lookupReady         chan struct{}
-	lookupCalls         int
+	mu                      sync.Mutex
+	orders                  map[string]*model.Order
+	createErr               error
+	lookupErr               error
+	getOrderErr             error
+	historyErr              error
+	historyResult           []model.Order
+	historyFilter           repository.OrderHistoryFilter
+	historyUserID           uuid.UUID
+	cancelErr               error
+	cancelConflictOrder     *model.Order
+	modifyErr               error
+	modifyConflictOrder     *model.Order
+	transitionErr           error
+	transitionConflictOrder *model.Order
+	getOrderBarrier         chan struct{}
+	getOrderReady           chan struct{}
+	getOrderCalls           int
+	lookupBarrier           chan struct{}
+	lookupReady             chan struct{}
+	lookupCalls             int
 }
 
 func newFakeOrderStore() *fakeOrderStore {
@@ -190,6 +192,48 @@ func (f *fakeOrderStore) ModifyOrderIfVersion(
 		order.LimitPricePaise = copyInt64(limitPricePaise)
 		order.UpdatedAt = updatedAt
 		order.Version++
+		return true, nil
+	}
+	return false, nil
+}
+
+func (f *fakeOrderStore) TransitionOrderIfVersion(
+	_ context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	from model.OrderStatus,
+	to model.OrderStatus,
+	updatedAt time.Time,
+	closedAt *time.Time,
+) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.transitionErr != nil {
+		return false, f.transitionErr
+	}
+	for key, order := range f.orders {
+		if order.ID != orderID || order.UserID != userID {
+			continue
+		}
+		if f.transitionConflictOrder != nil {
+			copy := *f.transitionConflictOrder
+			f.orders[key] = &copy
+			f.transitionConflictOrder = nil
+			return false, nil
+		}
+		if order.Version != expectedVersion || order.Status != from {
+			return false, nil
+		}
+		if err := model.ValidateOrderStatusTransition(from, to); err != nil {
+			return false, err
+		}
+		order.Status = to
+		order.Version++
+		order.UpdatedAt = updatedAt
+		if closedAt != nil {
+			order.ClosedAt = closedAt
+		}
 		return true, nil
 	}
 	return false, nil
@@ -758,6 +802,108 @@ func TestModifyOrderRepositoryErrors(t *testing.T) {
 	quantity := int64(12)
 	if _, err := NewOrderService(store).ModifyOrder(context.Background(), order.UserID, order.ID, 1, ModifyOrderRequest{Quantity: &quantity}); err == nil || !errors.Is(err, store.modifyErr) {
 		t.Fatalf("ModifyOrder() error = %v, want wrapped repository error", err)
+	}
+}
+
+func TestTransitionOrderAllowsEveryDefinedTransition(t *testing.T) {
+	transitions := []struct {
+		from model.OrderStatus
+		to   model.OrderStatus
+	}{
+		{model.OrderStatusPending, model.OrderStatusReserved},
+		{model.OrderStatusPending, model.OrderStatusCancelled},
+		{model.OrderStatusPending, model.OrderStatusRejected},
+		{model.OrderStatusReserved, model.OrderStatusOpen},
+		{model.OrderStatusReserved, model.OrderStatusCancelled},
+		{model.OrderStatusReserved, model.OrderStatusRejected},
+		{model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
+		{model.OrderStatusOpen, model.OrderStatusFilled},
+		{model.OrderStatusOpen, model.OrderStatusCancelled},
+		{model.OrderStatusPartiallyFilled, model.OrderStatusFilled},
+		{model.OrderStatusPartiallyFilled, model.OrderStatusCancelled},
+	}
+	for _, transition := range transitions {
+		t.Run(string(transition.from)+"_to_"+string(transition.to), func(t *testing.T) {
+			store := newFakeOrderStore()
+			order := &model.Order{
+				ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "transition-" + string(transition.from) + string(transition.to),
+				Status: transition.from, Version: 7,
+			}
+			seedFakeOrder(store, order)
+
+			result, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, transition.to)
+			if err != nil {
+				t.Fatalf("TransitionOrder() error = %v", err)
+			}
+			if result.Status != transition.to || result.Version != order.Version+1 {
+				t.Fatalf("unexpected transitioned order: %+v", result)
+			}
+			if model.IsTerminalOrderStatus(transition.to) && result.ClosedAt == nil {
+				t.Fatalf("terminal status %s did not set ClosedAt", transition.to)
+			}
+		})
+	}
+}
+
+func TestTransitionOrderRejectsInvalidAndTerminalTransitions(t *testing.T) {
+	transitions := []struct {
+		from model.OrderStatus
+		to   model.OrderStatus
+	}{
+		{model.OrderStatusPending, model.OrderStatusFilled},
+		{model.OrderStatusFilled, model.OrderStatusOpen},
+		{model.OrderStatusCancelled, model.OrderStatusPending},
+		{model.OrderStatusRejected, model.OrderStatusFilled},
+	}
+	for _, transition := range transitions {
+		t.Run(string(transition.from)+"_to_"+string(transition.to), func(t *testing.T) {
+			store := newFakeOrderStore()
+			order := &model.Order{
+				ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "invalid-transition-" + string(transition.from) + string(transition.to),
+				Status: transition.from, Version: 1,
+			}
+			seedFakeOrder(store, order)
+			if _, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, 1, transition.to); !errors.Is(err, model.ErrInvalidOrderStatusTransition) {
+				t.Fatalf("TransitionOrder() error = %v, want invalid transition error", err)
+			}
+		})
+	}
+}
+
+func TestTransitionOrderDetectsVersionConflict(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "transition-version-race",
+		Status: model.OrderStatusPending, Version: 3,
+	}
+	seedFakeOrder(store, order)
+	concurrent := *order
+	concurrent.Status = model.OrderStatusReserved
+	concurrent.Version++
+	store.transitionConflictOrder = &concurrent
+
+	if _, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusReserved); !errors.Is(err, ErrOrderTransitionConflict) {
+		t.Fatalf("TransitionOrder() error = %v, want ErrOrderTransitionConflict", err)
+	}
+	current, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != model.OrderStatusReserved || current.Version != order.Version+1 {
+		t.Fatalf("concurrent transition was overwritten: %+v", current)
+	}
+}
+
+func TestTransitionOrderRepositoryError(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "transition-error",
+		Status: model.OrderStatusPending, Version: 1,
+	}
+	seedFakeOrder(store, order)
+	store.transitionErr = errors.New("update failed")
+	if _, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusReserved); err == nil || !errors.Is(err, store.transitionErr) {
+		t.Fatalf("TransitionOrder() error = %v, want wrapped repository error", err)
 	}
 }
 

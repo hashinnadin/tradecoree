@@ -204,10 +204,26 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 		return errors.New("order version must be greater than zero")
 	}
 
+	var current model.Order
+	if err := r.db.WithContext(ctx).Select("status", "version").First(&current, "id = ?", order.ID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return gorm.ErrRecordNotFound
+		}
+		return fmt.Errorf("load order before update: %w", err)
+	}
+	if current.Version != order.Version {
+		return ErrOrderVersionConflict
+	}
+	if current.Status != order.Status {
+		if err := model.ValidateOrderStatusTransition(current.Status, order.Status); err != nil {
+			return err
+		}
+	}
+
 	updatedAt := time.Now().UTC()
 	result := r.db.WithContext(ctx).
 		Model(&model.Order{}).
-		Where("id = ? AND version = ?", order.ID, order.Version).
+		Where("id = ? AND version = ? AND status = ?", order.ID, order.Version, current.Status).
 		Updates(map[string]interface{}{
 			"user_id":                  order.UserID,
 			"idempotency_key":          order.IdempotencyKey,
@@ -257,12 +273,7 @@ func (r *OrderRepository) CancelOrderIfVersion(
 	expectedVersion int64,
 	closedAt time.Time,
 ) (bool, error) {
-	eligibleStatuses := []model.OrderStatus{
-		model.OrderStatusPending,
-		model.OrderStatusReserved,
-		model.OrderStatusOpen,
-		model.OrderStatusPartiallyFilled,
-	}
+	eligibleStatuses := model.OrderStatusesThatCanTransitionTo(model.OrderStatusCancelled)
 	result := r.db.WithContext(ctx).
 		Model(&model.Order{}).
 		Where(
@@ -280,6 +291,46 @@ func (r *OrderRepository) CancelOrderIfVersion(
 		})
 	if result.Error != nil {
 		return false, fmt.Errorf("cancel order conditionally: %w", result.Error)
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// TransitionOrderIfVersion atomically changes an order status only when its
+// owner, source status, and version still match.
+func (r *OrderRepository) TransitionOrderIfVersion(
+	ctx context.Context,
+	userID uuid.UUID,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	from model.OrderStatus,
+	to model.OrderStatus,
+	updatedAt time.Time,
+	closedAt *time.Time,
+) (bool, error) {
+	if err := model.ValidateOrderStatusTransition(from, to); err != nil {
+		return false, err
+	}
+
+	updates := map[string]interface{}{
+		"status":     to,
+		"updated_at": updatedAt,
+		"version":    gorm.Expr("version + 1"),
+	}
+	if closedAt != nil {
+		updates["closed_at"] = closedAt
+	}
+	result := r.db.WithContext(ctx).
+		Model(&model.Order{}).
+		Where(
+			"id = ? AND user_id = ? AND version = ? AND status = ?",
+			orderID,
+			userID,
+			expectedVersion,
+			from,
+		).
+		Updates(updates)
+	if result.Error != nil {
+		return false, fmt.Errorf("transition order status: %w", result.Error)
 	}
 	return result.RowsAffected == 1, nil
 }
