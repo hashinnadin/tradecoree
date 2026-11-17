@@ -13,15 +13,18 @@ func TestValidateOrderStatusTransitionAllowsDefinedTransitions(t *testing.T) {
 		{OrderStatusPending, OrderStatusReserved},
 		{OrderStatusPending, OrderStatusCancelled},
 		{OrderStatusPending, OrderStatusRejected},
+		{OrderStatusPending, OrderStatusExpired},
 		{OrderStatusReserved, OrderStatusOpen},
 		{OrderStatusReserved, OrderStatusCancelled},
 		{OrderStatusReserved, OrderStatusRejected},
 		{OrderStatusOpen, OrderStatusPartiallyFilled},
 		{OrderStatusOpen, OrderStatusFilled},
 		{OrderStatusOpen, OrderStatusCancelled},
+		{OrderStatusOpen, OrderStatusExpired},
 		{OrderStatusPartiallyFilled, OrderStatusPartiallyFilled},
 		{OrderStatusPartiallyFilled, OrderStatusFilled},
 		{OrderStatusPartiallyFilled, OrderStatusCancelled},
+		{OrderStatusPartiallyFilled, OrderStatusExpired},
 	}
 
 	for _, transition := range allowed {
@@ -37,7 +40,7 @@ func TestValidateOrderStatusTransitionRejectsInvalidAndTerminalTransitions(t *te
 	statuses := []OrderStatus{
 		OrderStatusPending, OrderStatusReserved, OrderStatusOpen,
 		OrderStatusPartiallyFilled, OrderStatusFilled,
-		OrderStatusCancelled, OrderStatusRejected,
+		OrderStatusCancelled, OrderStatusRejected, OrderStatusExpired,
 	}
 	invalid := []struct {
 		from OrderStatus
@@ -57,7 +60,7 @@ func TestValidateOrderStatusTransitionRejectsInvalidAndTerminalTransitions(t *te
 		})
 	}
 
-	for _, from := range []OrderStatus{OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected} {
+	for _, from := range []OrderStatus{OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected, OrderStatusExpired} {
 		for _, to := range statuses {
 			t.Run(string(from)+"_to_"+string(to), func(t *testing.T) {
 				err := ValidateOrderStatusTransition(from, to)
@@ -70,7 +73,7 @@ func TestValidateOrderStatusTransitionRejectsInvalidAndTerminalTransitions(t *te
 }
 
 func TestTerminalOrderStatuses(t *testing.T) {
-	for _, status := range []OrderStatus{OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected} {
+	for _, status := range []OrderStatus{OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected, OrderStatusExpired} {
 		if !IsTerminalOrderStatus(status) {
 			t.Errorf("IsTerminalOrderStatus(%s) = false", status)
 		}

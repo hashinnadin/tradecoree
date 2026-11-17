@@ -27,4 +27,14 @@ const (
 	OrderStatusFilled          OrderStatus = "FILLED"
 	OrderStatusCancelled       OrderStatus = "CANCELLED"
 	OrderStatusRejected        OrderStatus = "REJECTED"
+	OrderStatusExpired         OrderStatus = "EXPIRED"
+)
+
+// TimeInForce controls how long an order remains eligible for processing.
+type TimeInForce string
+
+const (
+	TimeInForceDay TimeInForce = "DAY"
+	TimeInForceGTC TimeInForce = "GTC"
+	TimeInForceGTD TimeInForce = "GTD"
 )

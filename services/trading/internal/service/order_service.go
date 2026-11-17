@@ -32,6 +32,7 @@ var (
 	ErrOrderNotExecutable           = errors.New("order is not executable")
 	ErrExecutionIDConflict          = errors.New("execution ID was already used for different details")
 	ErrExecutionHistoryInconsistent = errors.New("order fill history is inconsistent")
+	ErrInvalidOrderExpiry           = errors.New("invalid order expiry")
 )
 
 const (
@@ -54,6 +55,8 @@ type OrderStore interface {
 	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, time.Time) (bool, error)
 	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus, time.Time, *time.Time) (bool, error)
 	RecordFill(context.Context, uuid.UUID, uuid.UUID, *model.Fill, repository.FillOrderUpdater) (*model.Order, bool, error)
+	GetExpiredOrders(context.Context, time.Time, int) ([]model.Order, error)
+	ExpireOrderIfVersion(context.Context, uuid.UUID, int64, model.OrderStatus, time.Time) (bool, error)
 }
 
 type OrderService struct {
@@ -72,6 +75,8 @@ type CreateOrderRequest struct {
 	Type            model.OrderType
 	Quantity        int64
 	LimitPricePaise *int64
+	TimeInForce     model.TimeInForce
+	ExpireAt        *time.Time
 }
 
 type GetOrderHistoryRequest struct {
@@ -101,6 +106,9 @@ type RecordExecutionRequest struct {
 // CreateOrder validates the request, applies user-scoped idempotency, and
 // persists a new order in the PENDING state.
 func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderRequest) (*model.Order, error) {
+	if request.TimeInForce == "" {
+		request.TimeInForce = model.TimeInForceGTC
+	}
 	if err := validateCreateOrderRequest(request); err != nil {
 		return nil, err
 	}
@@ -118,6 +126,12 @@ func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderReque
 		return nil, fmt.Errorf("check order idempotency key: %w", err)
 	}
 
+	now := time.Now().UTC()
+	expireAt, err := resolveOrderExpiry(request.TimeInForce, request.ExpireAt, now)
+	if err != nil {
+		return nil, err
+	}
+
 	order := &model.Order{
 		UserID:                request.UserID,
 		IdempotencyKey:        request.IdempotencyKey,
@@ -125,6 +139,8 @@ func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderReque
 		Symbol:                request.Symbol,
 		Side:                  request.Side,
 		Type:                  request.Type,
+		TimeInForce:           request.TimeInForce,
+		ExpireAt:              expireAt,
 		Status:                model.OrderStatusPending,
 		Quantity:              request.Quantity,
 		FilledQuantity:        0,
@@ -150,6 +166,38 @@ func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderReque
 	}
 
 	return order, nil
+}
+
+// ExpireOrders processes one bounded batch. A failed candidate is reported,
+// while processing continues for the rest of the batch. A CAS miss is benign:
+// another operation already changed or expired that order.
+func (s *OrderService) ExpireOrders(ctx context.Context, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, fmt.Errorf("%w: batch limit must be positive", ErrInvalidOrderExpiry)
+	}
+	now = now.UTC()
+	orders, err := s.orders.GetExpiredOrders(ctx, now, limit)
+	if err != nil {
+		return 0, fmt.Errorf("load expired orders: %w", err)
+	}
+
+	expired := 0
+	var failures []error
+	for _, order := range orders {
+		if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusExpired); err != nil {
+			failures = append(failures, fmt.Errorf("order %s has non-expirable status %s: %w", order.ID, order.Status, err))
+			continue
+		}
+		updated, err := s.orders.ExpireOrderIfVersion(ctx, order.ID, order.Version, order.Status, now)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("expire order %s: %w", order.ID, err))
+			continue
+		}
+		if updated {
+			expired++
+		}
+	}
+	return expired, errors.Join(failures...)
 }
 
 // GetOrder returns an order only when it belongs to the requesting user.
@@ -645,24 +693,51 @@ func validateCreateOrderRequest(request CreateOrderRequest) error {
 	if !validIdempotencyKeyPattern.MatchString(request.IdempotencyKey) {
 		return fmt.Errorf("%w: idempotency key must be 1-100 letters, digits, or ._:- characters", ErrInvalidOrderInput)
 	}
+	switch request.TimeInForce {
+	case model.TimeInForceGTC:
+		if request.ExpireAt != nil {
+			return fmt.Errorf("%w: GTC orders cannot specify an expiry", ErrInvalidOrderInput)
+		}
+	case model.TimeInForceDay:
+		if request.ExpireAt != nil {
+			return fmt.Errorf("%w: DAY expiry is calculated by the service", ErrInvalidOrderInput)
+		}
+	case model.TimeInForceGTD:
+		if request.ExpireAt == nil {
+			return fmt.Errorf("%w: GTD orders require an expiry timestamp", ErrInvalidOrderInput)
+		}
+	default:
+		return fmt.Errorf("%w: time in force must be DAY, GTC, or GTD", ErrInvalidOrderInput)
+	}
 	return nil
 }
 
 func hashCreateOrderRequest(request CreateOrderRequest) (string, error) {
+	timeInForce := request.TimeInForce
+	if timeInForce == "" {
+		timeInForce = model.TimeInForceGTC
+	}
 	canonical := struct {
-		UserID          string          `json:"user_id"`
-		Symbol          string          `json:"symbol"`
-		Side            model.OrderSide `json:"side"`
-		Type            model.OrderType `json:"type"`
-		Quantity        int64           `json:"quantity"`
-		LimitPricePaise *int64          `json:"limit_price_paise"`
+		UserID          string            `json:"user_id"`
+		Symbol          string            `json:"symbol"`
+		Side            model.OrderSide   `json:"side"`
+		Type            model.OrderType   `json:"type"`
+		TimeInForce     model.TimeInForce `json:"time_in_force"`
+		ExpireAt        *time.Time        `json:"expire_at,omitempty"`
+		Quantity        int64             `json:"quantity"`
+		LimitPricePaise *int64            `json:"limit_price_paise"`
 	}{
 		UserID:          request.UserID.String(),
 		Symbol:          request.Symbol,
 		Side:            request.Side,
 		Type:            request.Type,
+		TimeInForce:     timeInForce,
 		Quantity:        request.Quantity,
 		LimitPricePaise: request.LimitPricePaise,
+	}
+	if timeInForce == model.TimeInForceGTD && request.ExpireAt != nil {
+		expiry := request.ExpireAt.UTC()
+		canonical.ExpireAt = &expiry
 	}
 
 	payload, err := json.Marshal(canonical)
@@ -671,6 +746,46 @@ func hashCreateOrderRequest(request CreateOrderRequest) (string, error) {
 	}
 	digest := sha256.Sum256(payload)
 	return hex.EncodeToString(digest[:]), nil
+}
+
+var indiaLocation = func() *time.Location {
+	location, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		// Asia/Kolkata has no daylight-saving changes; this fixed offset keeps
+		// expiry calculations deterministic if system zoneinfo is unavailable.
+		return time.FixedZone("IST", 5*60*60+30*60)
+	}
+	return location
+}()
+
+// resolveOrderExpiry applies the platform's current paper-trading calendar:
+// a DAY order expires at 15:30 IST on the next weekday session; GTD uses the
+// caller timestamp and GTC has no automatic expiry. Exchange holidays are not
+// modeled yet and must be added before treating this as exchange-calendar time.
+func resolveOrderExpiry(tif model.TimeInForce, requested *time.Time, now time.Time) (*time.Time, error) {
+	switch tif {
+	case model.TimeInForceGTC:
+		return nil, nil
+	case model.TimeInForceGTD:
+		if requested == nil || !requested.After(now) {
+			return nil, fmt.Errorf("%w: GTD expiry must be in the future", ErrInvalidOrderInput)
+		}
+		expiry := requested.UTC()
+		return &expiry, nil
+	case model.TimeInForceDay:
+		localNow := now.In(indiaLocation)
+		date := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 15, 30, 0, 0, indiaLocation)
+		if !localNow.Before(date) {
+			date = date.AddDate(0, 0, 1)
+		}
+		for date.Weekday() == time.Saturday || date.Weekday() == time.Sunday {
+			date = date.AddDate(0, 0, 1)
+		}
+		expiry := date.UTC()
+		return &expiry, nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported time in force", ErrInvalidOrderInput)
+	}
 }
 
 func resolveIdempotentOrder(existing *model.Order, requestHash string) (*model.Order, error) {

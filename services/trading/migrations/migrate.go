@@ -3,6 +3,7 @@ package migrations
 import (
 	"embed"
 	"fmt"
+	"io/fs"
 
 	"gorm.io/gorm"
 )
@@ -10,7 +11,7 @@ import (
 //go:embed *.sql
 var files embed.FS
 
-const initialSchemaVersion = 1
+const latestSchemaVersion = 2
 
 // Apply installs Trading Service schema migrations that have not been applied.
 func Apply(db *gorm.DB) error {
@@ -28,26 +29,33 @@ func Apply(db *gorm.DB) error {
 			return fmt.Errorf("create trading migration table: %w", err)
 		}
 
-		applied, err := migrationApplied(tx, initialSchemaVersion)
-		if err != nil {
-			return err
-		}
-		if applied {
-			return nil
-		}
+		for version := 1; version <= latestSchemaVersion; version++ {
+			applied, err := migrationApplied(tx, version)
+			if err != nil {
+				return err
+			}
+			if applied {
+				continue
+			}
 
-		schema, err := files.ReadFile("001_create_trading_tables.sql")
-		if err != nil {
-			return fmt.Errorf("read initial trading schema: %w", err)
-		}
-		if err := tx.Exec(string(schema)).Error; err != nil {
-			return fmt.Errorf("apply initial trading schema: %w", err)
-		}
-		if err := tx.Exec(
-			"INSERT INTO trading_schema_migrations (version) VALUES (?)",
-			initialSchemaVersion,
-		).Error; err != nil {
-			return fmt.Errorf("record initial trading schema: %w", err)
+			name := fmt.Sprintf("%03d_*.sql", version)
+			matches, err := fs.Glob(files, name)
+			if err != nil || len(matches) != 1 {
+				return fmt.Errorf("find trading migration %d: expected one embedded SQL file, found %d", version, len(matches))
+			}
+			schema, err := files.ReadFile(matches[0])
+			if err != nil {
+				return fmt.Errorf("read trading migration %d: %w", version, err)
+			}
+			if err := tx.Exec(string(schema)).Error; err != nil {
+				return fmt.Errorf("apply trading migration %d: %w", version, err)
+			}
+			if err := tx.Exec(
+				"INSERT INTO trading_schema_migrations (version) VALUES (?)",
+				version,
+			).Error; err != nil {
+				return fmt.Errorf("record trading migration %d: %w", version, err)
+			}
 		}
 
 		return nil

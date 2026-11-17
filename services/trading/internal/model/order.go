@@ -16,6 +16,8 @@ type Order struct {
 	Symbol                string      `gorm:"type:varchar(20);not null;index"`
 	Side                  OrderSide   `gorm:"type:varchar(10);not null"`
 	Type                  OrderType   `gorm:"type:varchar(10);not null"`
+	TimeInForce           TimeInForce `gorm:"type:varchar(3);not null;default:GTC"`
+	ExpireAt              *time.Time  `gorm:"type:timestamptz;index"`
 	Status                OrderStatus `gorm:"type:varchar(20);not null;index"`
 	Quantity              int64       `gorm:"not null"`
 	FilledQuantity        int64       `gorm:"not null;default:0"`

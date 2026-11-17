@@ -233,6 +233,8 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 			"symbol":                   order.Symbol,
 			"side":                     order.Side,
 			"type":                     order.Type,
+			"time_in_force":            order.TimeInForce,
+			"expire_at":                order.ExpireAt,
 			"status":                   order.Status,
 			"quantity":                 order.Quantity,
 			"filled_quantity":          order.FilledQuantity,
@@ -264,6 +266,67 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 	order.Version++
 	order.UpdatedAt = updatedAt
 	return nil
+}
+
+// GetExpiredOrders returns one bounded batch of orders eligible for expiry.
+// RESERVED orders are intentionally excluded until wallet reservations can be
+// released safely. DAY and GTD have an expiry timestamp; GTC never does.
+func (r *OrderRepository) GetExpiredOrders(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+) ([]model.Order, error) {
+	if limit <= 0 {
+		return nil, errors.New("expiry batch limit must be positive")
+	}
+	var orders []model.Order
+	err := r.db.WithContext(ctx).
+		Where("time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= ? AND status IN ?",
+			[]model.TimeInForce{model.TimeInForceDay, model.TimeInForceGTD},
+			now,
+			[]model.OrderStatus{model.OrderStatusPending, model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
+		).
+		Order("expire_at ASC").
+		Order("id ASC").
+		Limit(limit).
+		Find(&orders).Error
+	if err != nil {
+		return nil, fmt.Errorf("find expired orders: %w", err)
+	}
+	return orders, nil
+}
+
+// ExpireOrderIfVersion atomically expires an order only if its ownerless
+// lifecycle fields still match the candidate read by the expiry scan.
+func (r *OrderRepository) ExpireOrderIfVersion(
+	ctx context.Context,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	from model.OrderStatus,
+	now time.Time,
+) (bool, error) {
+	if err := model.ValidateOrderStatusTransition(from, model.OrderStatusExpired); err != nil {
+		return false, err
+	}
+	result := r.db.WithContext(ctx).
+		Model(&model.Order{}).
+		Where("id = ? AND version = ? AND status = ? AND time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= ?",
+			orderID,
+			expectedVersion,
+			from,
+			[]model.TimeInForce{model.TimeInForceDay, model.TimeInForceGTD},
+			now,
+		).
+		Updates(map[string]interface{}{
+			"status":     model.OrderStatusExpired,
+			"closed_at":  now,
+			"updated_at": now,
+			"version":    gorm.Expr("version + 1"),
+		})
+	if result.Error != nil {
+		return false, fmt.Errorf("expire order conditionally: %w", result.Error)
+	}
+	return result.RowsAffected == 1, nil
 }
 
 // CancelOrderIfVersion atomically cancels an eligible order if its owner,

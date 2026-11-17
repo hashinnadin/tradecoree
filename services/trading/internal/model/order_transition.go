@@ -12,6 +12,7 @@ var allowedOrderStatusTransitions = map[OrderStatus]map[OrderStatus]struct{}{
 		OrderStatusReserved:  {},
 		OrderStatusCancelled: {},
 		OrderStatusRejected:  {},
+		OrderStatusExpired:   {},
 	},
 	OrderStatusReserved: {
 		OrderStatusOpen:      {},
@@ -22,11 +23,13 @@ var allowedOrderStatusTransitions = map[OrderStatus]map[OrderStatus]struct{}{
 		OrderStatusPartiallyFilled: {},
 		OrderStatusFilled:          {},
 		OrderStatusCancelled:       {},
+		OrderStatusExpired:         {},
 	},
 	OrderStatusPartiallyFilled: {
 		OrderStatusPartiallyFilled: {},
 		OrderStatusFilled:          {},
 		OrderStatusCancelled:       {},
+		OrderStatusExpired:         {},
 	},
 }
 
@@ -60,7 +63,7 @@ func OrderStatusesThatCanTransitionTo(target OrderStatus) []OrderStatus {
 
 func IsTerminalOrderStatus(status OrderStatus) bool {
 	switch status {
-	case OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected:
+	case OrderStatusFilled, OrderStatusCancelled, OrderStatusRejected, OrderStatusExpired:
 		return true
 	default:
 		return false

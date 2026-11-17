@@ -32,6 +32,10 @@ type fakeOrderStore struct {
 	transitionErr           error
 	transitionConflictOrder *model.Order
 	recordFillErr           error
+	expiryQueryErr          error
+	expiryUpdateErr         error
+	expiryConflictOrder     *model.Order
+	expiryFailID            uuid.UUID
 	getOrderBarrier         chan struct{}
 	getOrderReady           chan struct{}
 	getOrderCalls           int
@@ -319,6 +323,73 @@ func (f *fakeOrderStore) GetOrderHistory(
 	return append([]model.Order(nil), f.historyResult...), nil
 }
 
+func (f *fakeOrderStore) GetExpiredOrders(_ context.Context, now time.Time, limit int) ([]model.Order, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.expiryQueryErr != nil {
+		return nil, f.expiryQueryErr
+	}
+	orders := make([]model.Order, 0)
+	for _, order := range f.orders {
+		if order.ExpireAt == nil || order.ExpireAt.After(now) ||
+			(order.TimeInForce != model.TimeInForceDay && order.TimeInForce != model.TimeInForceGTD) {
+			continue
+		}
+		if order.Status != model.OrderStatusPending && order.Status != model.OrderStatusOpen && order.Status != model.OrderStatusPartiallyFilled {
+			continue
+		}
+		orders = append(orders, *order)
+	}
+	if len(orders) > limit {
+		orders = orders[:limit]
+	}
+	return orders, nil
+}
+
+func (f *fakeOrderStore) ExpireOrderIfVersion(
+	_ context.Context,
+	orderID uuid.UUID,
+	expectedVersion int64,
+	from model.OrderStatus,
+	now time.Time,
+) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.expiryUpdateErr != nil {
+		return false, f.expiryUpdateErr
+	}
+	if orderID == f.expiryFailID {
+		return false, errors.New("simulated expiry update failure")
+	}
+	for _, order := range f.orders {
+		if order.ID != orderID {
+			continue
+		}
+		if f.expiryConflictOrder != nil {
+			copy := *f.expiryConflictOrder
+			for key, stored := range f.orders {
+				if stored.ID == orderID {
+					f.orders[key] = &copy
+				}
+			}
+			f.expiryConflictOrder = nil
+			return false, nil
+		}
+		if order.Version != expectedVersion || order.Status != from || order.ExpireAt == nil || order.ExpireAt.After(now) {
+			return false, nil
+		}
+		if err := model.ValidateOrderStatusTransition(from, model.OrderStatusExpired); err != nil {
+			return false, err
+		}
+		order.Status = model.OrderStatusExpired
+		order.ClosedAt = &now
+		order.UpdatedAt = now
+		order.Version++
+		return true, nil
+	}
+	return false, nil
+}
+
 func fakeStoreKey(userID uuid.UUID, key string) string {
 	return fmt.Sprintf("%s:%s", userID, key)
 }
@@ -375,7 +446,7 @@ func TestCreateOrderCreatesPendingWithDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrder() error = %v", err)
 	}
-	if order.Status != model.OrderStatusPending || order.Version != 1 {
+	if order.Status != model.OrderStatusPending || order.Version != 1 || order.TimeInForce != model.TimeInForceGTC || order.ExpireAt != nil {
 		t.Fatalf("unexpected initial status/version: %s/%d", order.Status, order.Version)
 	}
 	if order.FilledQuantity != 0 || order.ReservedCashPaise != 0 || order.ReservedQuantity != 0 {
@@ -385,6 +456,237 @@ func TestCreateOrderCreatesPendingWithDefaults(t *testing.T) {
 		t.Fatalf("unexpected initial order values: %+v", order)
 	}
 }
+
+func TestCreateOrderTimeInForceOptions(t *testing.T) {
+	t.Run("DAY", func(t *testing.T) {
+		request := validCreateOrderRequest()
+		request.TimeInForce = model.TimeInForceDay
+		order, err := NewOrderService(newFakeOrderStore()).CreateOrder(context.Background(), request)
+		if err != nil {
+			t.Fatalf("CreateOrder(DAY) error = %v", err)
+		}
+		if order.TimeInForce != model.TimeInForceDay || order.ExpireAt == nil {
+			t.Fatalf("DAY order expiry not stored: %+v", order)
+		}
+		local := order.ExpireAt.In(indiaLocation)
+		if local.Hour() != 15 || local.Minute() != 30 || local.Weekday() == time.Saturday || local.Weekday() == time.Sunday {
+			t.Fatalf("DAY expiry = %s, want weekday 15:30 IST", local)
+		}
+	})
+	t.Run("GTD", func(t *testing.T) {
+		request := validCreateOrderRequest()
+		request.TimeInForce = model.TimeInForceGTD
+		requestedExpiry := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+		request.ExpireAt = &requestedExpiry
+		order, err := NewOrderService(newFakeOrderStore()).CreateOrder(context.Background(), request)
+		if err != nil {
+			t.Fatalf("CreateOrder(GTD) error = %v", err)
+		}
+		if order.TimeInForce != model.TimeInForceGTD || order.ExpireAt == nil || !order.ExpireAt.Equal(requestedExpiry) {
+			t.Fatalf("GTD expiry = %+v, want %s", order.ExpireAt, requestedExpiry)
+		}
+	})
+	t.Run("rejects invalid expiry", func(t *testing.T) {
+		request := validCreateOrderRequest()
+		request.TimeInForce = model.TimeInForceGTD
+		past := time.Now().UTC().Add(-time.Second)
+		request.ExpireAt = &past
+		if _, err := NewOrderService(newFakeOrderStore()).CreateOrder(context.Background(), request); !errors.Is(err, ErrInvalidOrderInput) {
+			t.Fatalf("past GTD expiry error = %v, want ErrInvalidOrderInput", err)
+		}
+	})
+}
+
+func TestResolveDayExpiryBoundaryAndWeekend(t *testing.T) {
+	friday := time.Date(2026, time.November, 13, 10, 0, 0, 0, indiaLocation)
+	expiry, err := resolveOrderExpiry(model.TimeInForceDay, nil, friday.UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSameDay := time.Date(2026, time.November, 13, 15, 30, 0, 0, indiaLocation)
+	if !expiry.Equal(wantSameDay) {
+		t.Fatalf("DAY expiry = %s, want %s", expiry.In(indiaLocation), wantSameDay)
+	}
+	afterClose := time.Date(2026, time.November, 13, 15, 30, 0, 0, indiaLocation)
+	expiry, err = resolveOrderExpiry(model.TimeInForceDay, nil, afterClose.UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMonday := time.Date(2026, time.November, 16, 15, 30, 0, 0, indiaLocation)
+	if !expiry.Equal(wantMonday) {
+		t.Fatalf("post-close DAY expiry = %s, want %s", expiry.In(indiaLocation), wantMonday)
+	}
+}
+
+func TestExpireOrdersStatusAndTimeInForceRules(t *testing.T) {
+	now := time.Date(2026, time.January, 5, 10, 0, 0, 0, time.UTC)
+	store := newFakeOrderStore()
+	open := openExecutionOrder(5)
+	open.TimeInForce = model.TimeInForceGTD
+	open.ExpireAt = timePointer(now)
+	seedFakeOrder(store, open)
+
+	partial := openExecutionOrder(10)
+	partial.Status = model.OrderStatusPartiallyFilled
+	partial.FilledQuantity = 4
+	partial.TimeInForce = model.TimeInForceDay
+	partial.ExpireAt = timePointer(now)
+	seedFakeOrder(store, partial)
+	store.fills["preserve-fill"] = &model.Fill{ID: uuid.New(), OrderID: partial.ID, ExecutionID: "preserve-fill", Quantity: 4, PricePaise: 500}
+
+	gtc := openExecutionOrder(2)
+	gtc.TimeInForce = model.TimeInForceGTC
+	gtc.ExpireAt = nil
+	seedFakeOrder(store, gtc)
+	reserved := openExecutionOrder(2)
+	reserved.Status = model.OrderStatusReserved
+	reserved.TimeInForce = model.TimeInForceGTD
+	reserved.ExpireAt = timePointer(now)
+	seedFakeOrder(store, reserved)
+	filled := openExecutionOrder(2)
+	filled.Status = model.OrderStatusFilled
+	filled.FilledQuantity = filled.Quantity
+	filled.TimeInForce = model.TimeInForceGTD
+	filled.ExpireAt = timePointer(now)
+	seedFakeOrder(store, filled)
+	cancelled := openExecutionOrder(2)
+	cancelled.Status = model.OrderStatusCancelled
+	cancelled.TimeInForce = model.TimeInForceGTD
+	cancelled.ExpireAt = timePointer(now)
+	seedFakeOrder(store, cancelled)
+
+	count, err := NewOrderService(store).ExpireOrders(context.Background(), now, 20)
+	if err != nil || count != 2 {
+		t.Fatalf("ExpireOrders() = %d, %v; want 2, nil", count, err)
+	}
+	currentOpen, _ := store.GetOrderByUserID(context.Background(), open.ID, open.UserID)
+	currentPartial, _ := store.GetOrderByUserID(context.Background(), partial.ID, partial.UserID)
+	currentGTC, _ := store.GetOrderByUserID(context.Background(), gtc.ID, gtc.UserID)
+	currentReserved, _ := store.GetOrderByUserID(context.Background(), reserved.ID, reserved.UserID)
+	if currentOpen.Status != model.OrderStatusExpired || currentOpen.ClosedAt == nil || currentOpen.Version != open.Version+1 {
+		t.Fatalf("OPEN order not safely expired: %+v", currentOpen)
+	}
+	if currentPartial.Status != model.OrderStatusExpired || currentPartial.FilledQuantity != 4 || currentPartial.Version != partial.Version+1 {
+		t.Fatalf("partial order history was not preserved: %+v", currentPartial)
+	}
+	if len(store.fills) != 1 || store.fills["preserve-fill"] == nil {
+		t.Fatal("expiry changed existing fill records")
+	}
+	currentFilled, _ := store.GetOrderByUserID(context.Background(), filled.ID, filled.UserID)
+	currentCancelled, _ := store.GetOrderByUserID(context.Background(), cancelled.ID, cancelled.UserID)
+	if currentGTC.Status != model.OrderStatusOpen || currentReserved.Status != model.OrderStatusReserved ||
+		currentFilled.Status != model.OrderStatusFilled || currentCancelled.Status != model.OrderStatusCancelled {
+		t.Fatalf("ineligible order was expired: GTC=%s RESERVED=%s FILLED=%s CANCELLED=%s", currentGTC.Status, currentReserved.Status, currentFilled.Status, currentCancelled.Status)
+	}
+}
+
+func TestExpireOrdersPendingAndExpiryBoundary(t *testing.T) {
+	now := time.Date(2026, time.January, 5, 10, 0, 0, 0, time.UTC)
+	store := newFakeOrderStore()
+	order := &model.Order{ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "pending-expiry", Status: model.OrderStatusPending, Version: 1, TimeInForce: model.TimeInForceGTD, ExpireAt: timePointer(now)}
+	seedFakeOrder(store, order)
+	count, err := NewOrderService(store).ExpireOrders(context.Background(), now, 10)
+	if err != nil || count != 1 {
+		t.Fatalf("expiry exactly at boundary = %d, %v; want 1, nil", count, err)
+	}
+	current, _ := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if current.Status != model.OrderStatusExpired {
+		t.Fatalf("PENDING status = %s, want EXPIRED", current.Status)
+	}
+}
+
+func TestExpireOrdersRepeatedAttemptIsIdempotent(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeOrderStore()
+	order := openExecutionOrder(4)
+	order.TimeInForce = model.TimeInForceGTD
+	order.ExpireAt = timePointer(now)
+	seedFakeOrder(store, order)
+	service := NewOrderService(store)
+	first, err := service.ExpireOrders(context.Background(), now, 10)
+	if err != nil || first != 1 {
+		t.Fatalf("first expiry = %d, %v", first, err)
+	}
+	second, err := service.ExpireOrders(context.Background(), now, 10)
+	if err != nil || second != 0 {
+		t.Fatalf("repeated expiry = %d, %v; want 0, nil", second, err)
+	}
+}
+
+func TestExpireOrdersContinuesAfterOrderError(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeOrderStore()
+	first := openExecutionOrder(1)
+	first.TimeInForce, first.ExpireAt = model.TimeInForceGTD, timePointer(now)
+	second := openExecutionOrder(1)
+	second.TimeInForce, second.ExpireAt = model.TimeInForceGTD, timePointer(now)
+	seedFakeOrder(store, first)
+	seedFakeOrder(store, second)
+	store.expiryFailID = first.ID
+	count, err := NewOrderService(store).ExpireOrders(context.Background(), now, 10)
+	if err == nil || count != 1 {
+		t.Fatalf("expiry batch = %d, %v; want one success and one reported error", count, err)
+	}
+	firstCurrent, _ := store.GetOrderByUserID(context.Background(), first.ID, first.UserID)
+	secondCurrent, _ := store.GetOrderByUserID(context.Background(), second.ID, second.UserID)
+	if firstCurrent.Status != model.OrderStatusOpen || secondCurrent.Status != model.OrderStatusExpired {
+		t.Fatalf("one update failure prevented later candidate: first=%s second=%s", firstCurrent.Status, secondCurrent.Status)
+	}
+}
+
+func TestExpireVersusConcurrentFillAndVersionConflict(t *testing.T) {
+	t.Run("fill wins compare-and-set", func(t *testing.T) {
+		now := time.Now().UTC()
+		store := newFakeOrderStore()
+		order := openExecutionOrder(3)
+		order.TimeInForce, order.ExpireAt = model.TimeInForceGTD, timePointer(now)
+		seedFakeOrder(store, order)
+		store.expiryConflictOrder = &model.Order{ID: order.ID, UserID: order.UserID, IdempotencyKey: order.IdempotencyKey, Status: model.OrderStatusFilled, FilledQuantity: 3, Version: order.Version + 1, TimeInForce: model.TimeInForceGTD, ExpireAt: order.ExpireAt}
+		count, err := NewOrderService(store).ExpireOrders(context.Background(), now, 10)
+		if err != nil || count != 0 {
+			t.Fatalf("concurrent version conflict = %d, %v; want no expiry", count, err)
+		}
+		current, _ := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+		if current.Status != model.OrderStatusFilled || current.FilledQuantity != 3 {
+			t.Fatalf("expiry overwrote concurrent fill: %+v", current)
+		}
+	})
+
+	t.Run("simultaneous fill and expiry", func(t *testing.T) {
+		now := time.Now().UTC()
+		store := newFakeOrderStore()
+		order := openExecutionOrder(3)
+		order.TimeInForce, order.ExpireAt = model.TimeInForceGTD, timePointer(now)
+		seedFakeOrder(store, order)
+		service := NewOrderService(store)
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		go func() {
+			<-start
+			_, err := service.ExpireOrders(context.Background(), now, 10)
+			errs <- err
+		}()
+		go func() {
+			<-start
+			_, err := service.RecordExecution(context.Background(), RecordExecutionRequest{
+				UserID: order.UserID, OrderID: order.ID, ExecutionID: "expiry-race-fill", Quantity: 3, PricePaise: 100,
+			})
+			errs <- err
+		}()
+		close(start)
+		<-errs
+		<-errs
+		current, _ := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+		if current.Status != model.OrderStatusFilled && current.Status != model.OrderStatusExpired {
+			t.Fatalf("race left unexpected status %s", current.Status)
+		}
+		if current.Status == model.OrderStatusFilled && current.FilledQuantity != order.Quantity {
+			t.Fatalf("filled quantity lost in race: %+v", current)
+		}
+	})
+}
+
+func timePointer(value time.Time) *time.Time { return &value }
 
 func TestCreateOrderIdempotency(t *testing.T) {
 	store := newFakeOrderStore()
