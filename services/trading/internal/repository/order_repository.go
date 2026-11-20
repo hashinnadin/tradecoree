@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -20,6 +21,15 @@ var (
 )
 
 const orderIdempotencyConstraint = "uq_orders_user_idempotency"
+
+const MaxRecoveryBatchSize = 500
+
+var recoveryOrderStatuses = []model.OrderStatus{
+	model.OrderStatusPending,
+	model.OrderStatusReserved,
+	model.OrderStatusOpen,
+	model.OrderStatusPartiallyFilled,
+}
 
 type OrderRepository struct {
 	db *gorm.DB
@@ -165,6 +175,102 @@ func (r *OrderRepository) GetOrderHistory(
 	}
 
 	return orders, nil
+}
+
+type RecoveryCursor struct {
+	CreatedAt time.Time
+	ID        uuid.UUID
+	HasValue  bool
+}
+
+type RecoveryOrderRecord struct {
+	Order        model.Order
+	FillQuantity string
+	FillCount    int64
+}
+
+type RecoveryOrderPage struct {
+	Cutoff time.Time
+	Orders []RecoveryOrderRecord
+}
+
+// GetOrdersForRecovery returns one read-only, snapshot-consistent page of
+// nonterminal orders with aggregate fill quantities. A zero cutoff captures
+// the database transaction timestamp for the beginning of the scan.
+func (r *OrderRepository) GetOrdersForRecovery(
+	ctx context.Context,
+	cutoff time.Time,
+	cursor RecoveryCursor,
+	limit int,
+) (RecoveryOrderPage, error) {
+	if limit <= 0 || limit > MaxRecoveryBatchSize {
+		return RecoveryOrderPage{}, fmt.Errorf("recovery page size must be between 1 and %d", MaxRecoveryBatchSize)
+	}
+
+	var page RecoveryOrderPage
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if cutoff.IsZero() {
+			if err := tx.Raw("SELECT transaction_timestamp()").Scan(&page.Cutoff).Error; err != nil {
+				return fmt.Errorf("capture recovery cutoff: %w", err)
+			}
+		} else {
+			page.Cutoff = cutoff
+		}
+
+		query := tx.Model(&model.Order{}).
+			Where("status IN ? AND created_at <= ?", recoveryOrderStatuses, page.Cutoff)
+		if cursor.HasValue {
+			query = query.Where(
+				"(created_at > ? OR (created_at = ? AND id > ?))",
+				cursor.CreatedAt,
+				cursor.CreatedAt,
+				cursor.ID,
+			)
+		}
+		var orders []model.Order
+		if err := query.Order("created_at ASC").Order("id ASC").Limit(limit).Find(&orders).Error; err != nil {
+			return fmt.Errorf("query recovery order page: %w", err)
+		}
+		page.Orders = make([]RecoveryOrderRecord, len(orders))
+		for i := range orders {
+			page.Orders[i] = RecoveryOrderRecord{Order: orders[i], FillQuantity: "0"}
+		}
+		if len(orders) == 0 {
+			return nil
+		}
+
+		orderIDs := make([]uuid.UUID, len(orders))
+		positions := make(map[uuid.UUID]int, len(orders))
+		for i := range orders {
+			orderIDs[i] = orders[i].ID
+			positions[orders[i].ID] = i
+		}
+		var aggregates []struct {
+			OrderID      uuid.UUID
+			FillQuantity string
+			FillCount    int64
+		}
+		if err := tx.Model(&model.Fill{}).
+			Select("order_id, COALESCE(SUM(quantity), 0)::text AS fill_quantity, COUNT(*) AS fill_count").
+			Where("order_id IN ?", orderIDs).
+			Group("order_id").
+			Scan(&aggregates).Error; err != nil {
+			return fmt.Errorf("aggregate recovery fills: %w", err)
+		}
+		for _, aggregate := range aggregates {
+			position, exists := positions[aggregate.OrderID]
+			if !exists {
+				return fmt.Errorf("fill aggregate returned an order outside the recovery page")
+			}
+			page.Orders[position].FillQuantity = aggregate.FillQuantity
+			page.Orders[position].FillCount = aggregate.FillCount
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return RecoveryOrderPage{}, fmt.Errorf("read recovery page: %w", err)
+	}
+	return page, nil
 }
 
 // GetOrderByIdempotencyKey finds an order using the user's idempotency key.

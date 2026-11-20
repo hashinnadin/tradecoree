@@ -46,12 +46,34 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	orderService := service.NewOrderService(repository.NewOrderRepository(db))
+	orderRepo := repository.NewOrderRepository(db)
+	recoveryService := service.NewRecoveryService(orderRepo, service.DefaultRecoveryBatchSize)
+	orderService := service.NewOrderService(orderRepo)
 	worker := service.NewOrderExpiryWorker(orderService, interval, 100)
-	if !worker.Start(ctx) {
-		log.Fatal("Trading order expiry worker already started")
+	if _, err := runRecoveryBeforeExpiry(ctx, recoveryService, worker, logRecoverySummary); err != nil {
+		log.Fatalf("Trading startup recovery failed; expiry worker was not started: %v", err)
 	}
 	log.Printf("Trading order expiry worker started with interval %s", interval)
 	<-ctx.Done()
 	log.Println("Trading Service shutting down")
+}
+
+func logRecoverySummary(summary service.RecoverySummary) {
+	level := "INFO"
+	if summary.ScanErrors > 0 {
+		level = "ERROR"
+	} else if summary.InconsistentOrders > 0 {
+		level = "WARN"
+	}
+	log.Printf(
+		"%s Trading order recovery: scanned=%d consistent=%d inconsistent=%d status_counts=%v inconsistency_counts=%v duration=%s scan_errors=%d",
+		level,
+		summary.ScannedOrders,
+		summary.ConsistentOrders,
+		summary.InconsistentOrders,
+		summary.CountsByStatus,
+		summary.CountsByInconsistency,
+		summary.Duration,
+		summary.ScanErrors,
+	)
 }
