@@ -1614,6 +1614,35 @@ func TestGetOrderHistoryForwardsFilters(t *testing.T) {
 	}
 }
 
+func TestGetOrderHistoryAcceptsAllSupportedStatuses(t *testing.T) {
+	statuses := []model.OrderStatus{
+		model.OrderStatusPending,
+		model.OrderStatusReserved,
+		model.OrderStatusOpen,
+		model.OrderStatusPartiallyFilled,
+		model.OrderStatusFilled,
+		model.OrderStatusCancelled,
+		model.OrderStatusRejected,
+		model.OrderStatusExpired,
+	}
+	for _, status := range statuses {
+		t.Run(string(status), func(t *testing.T) {
+			store := newFakeOrderStore()
+			_, err := NewOrderService(store).GetOrderHistory(
+				context.Background(),
+				uuid.New(),
+				GetOrderHistoryRequest{Status: status},
+			)
+			if err != nil {
+				t.Fatalf("GetOrderHistory(status=%s) error = %v", status, err)
+			}
+			if store.historyFilter.Status != status {
+				t.Fatalf("repository status = %s, want %s", store.historyFilter.Status, status)
+			}
+		})
+	}
+}
+
 func TestGetOrderHistoryPaginationDefaultsAndMaximum(t *testing.T) {
 	service := NewOrderService(newFakeOrderStore())
 	userID := uuid.New()

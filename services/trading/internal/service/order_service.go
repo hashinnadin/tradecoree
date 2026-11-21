@@ -637,7 +637,7 @@ func validateOrderHistoryFilters(filters GetOrderHistoryRequest) error {
 		switch filters.Status {
 		case model.OrderStatusPending, model.OrderStatusReserved, model.OrderStatusOpen,
 			model.OrderStatusPartiallyFilled, model.OrderStatusFilled,
-			model.OrderStatusCancelled, model.OrderStatusRejected:
+			model.OrderStatusCancelled, model.OrderStatusRejected, model.OrderStatusExpired:
 		default:
 			return fmt.Errorf("%w: unsupported status", ErrInvalidOrderHistory)
 		}
