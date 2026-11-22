@@ -32,6 +32,7 @@ type fakeOrderStore struct {
 	transitionErr           error
 	transitionConflictOrder *model.Order
 	recordFillErr           error
+	recordFillAt            time.Time
 	expiryQueryErr          error
 	expiryUpdateErr         error
 	expiryConflictOrder     *model.Order
@@ -286,7 +287,11 @@ func (f *fakeOrderStore) RecordFill(
 		}
 	}
 	updated := *current
-	if err := updateOrder(&updated, prior); err != nil {
+	databaseNow := f.recordFillAt
+	if databaseNow.IsZero() {
+		databaseNow = time.Now().UTC()
+	}
+	if err := updateOrder(&updated, prior, databaseNow); err != nil {
 		return nil, false, err
 	}
 	if f.recordFillErr != nil {
@@ -1429,6 +1434,89 @@ func TestRecordExecutionRejectsExceedingRemainingQuantity(t *testing.T) {
 	if len(store.fills) != 0 {
 		t.Fatal("excess execution was recorded")
 	}
+}
+
+func TestRecordExecutionExpiryValidation(t *testing.T) {
+	t.Run("expired OPEN order", func(t *testing.T) {
+		now := time.Now().UTC()
+		order := openExecutionOrder(5)
+		order.ExpireAt = timePointer(now.Add(-time.Second))
+		store := newFakeOrderStore()
+		seedFakeOrder(store, order)
+		_, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+			UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-expired-open", Quantity: 1, PricePaise: 100,
+		})
+		if !errors.Is(err, ErrOrderExpired) {
+			t.Fatalf("expired OPEN execution error = %v, want ErrOrderExpired", err)
+		}
+		if len(store.fills) != 0 {
+			t.Fatal("expired OPEN order created a fill")
+		}
+	})
+
+	t.Run("expired PARTIALLY_FILLED order", func(t *testing.T) {
+		now := time.Now().UTC()
+		order := openExecutionOrder(5)
+		order.Status = model.OrderStatusPartiallyFilled
+		order.FilledQuantity = 2
+		order.ExpireAt = timePointer(now.Add(-time.Second))
+		store := newFakeOrderStore()
+		seedFakeOrder(store, order)
+		_, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+			UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-expired-partial", Quantity: 1, PricePaise: 100,
+		})
+		if !errors.Is(err, ErrOrderExpired) {
+			t.Fatalf("expired PARTIALLY_FILLED execution error = %v, want ErrOrderExpired", err)
+		}
+		if len(store.fills) != 0 {
+			t.Fatal("expired PARTIALLY_FILLED order created a fill")
+		}
+	})
+
+	t.Run("future expiry accepts execution", func(t *testing.T) {
+		order := openExecutionOrder(5)
+		order.ExpireAt = timePointer(time.Now().UTC().Add(time.Hour))
+		store := newFakeOrderStore()
+		seedFakeOrder(store, order)
+		if _, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+			UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-before-expiry", Quantity: 1, PricePaise: 100,
+		}); err != nil {
+			t.Fatalf("valid non-expired execution error = %v", err)
+		}
+		if len(store.fills) != 1 {
+			t.Fatalf("valid execution created %d fills, want 1", len(store.fills))
+		}
+	})
+
+	t.Run("nil expiry accepts GTC execution", func(t *testing.T) {
+		order := openExecutionOrder(5)
+		order.ExpireAt = nil
+		store := newFakeOrderStore()
+		seedFakeOrder(store, order)
+		if _, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+			UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-gtc-no-expiry", Quantity: 1, PricePaise: 100,
+		}); err != nil {
+			t.Fatalf("GTC execution error = %v", err)
+		}
+	})
+
+	t.Run("expiry boundary is exclusive", func(t *testing.T) {
+		boundary := time.Date(2026, time.January, 5, 10, 0, 0, 0, time.UTC)
+		order := openExecutionOrder(5)
+		order.ExpireAt = timePointer(boundary)
+		store := newFakeOrderStore()
+		store.recordFillAt = boundary
+		seedFakeOrder(store, order)
+		_, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
+			UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-at-expiry", Quantity: 1, PricePaise: 100,
+		})
+		if !errors.Is(err, ErrOrderExpired) {
+			t.Fatalf("execution exactly at expiry error = %v, want ErrOrderExpired", err)
+		}
+		if len(store.fills) != 0 {
+			t.Fatal("execution at expiry boundary created a fill")
+		}
+	})
 }
 
 func TestRecordExecutionEnforcesLimitPriceAndSide(t *testing.T) {

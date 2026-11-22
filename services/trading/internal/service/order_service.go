@@ -30,6 +30,7 @@ var (
 	ErrOrderTransitionConflict      = errors.New("order status changed concurrently")
 	ErrInvalidExecution             = errors.New("invalid execution")
 	ErrOrderNotExecutable           = errors.New("order is not executable")
+	ErrOrderExpired                 = errors.New("order has expired")
 	ErrExecutionIDConflict          = errors.New("execution ID was already used for different details")
 	ErrExecutionHistoryInconsistent = errors.New("order fill history is inconsistent")
 	ErrInvalidOrderExpiry           = errors.New("invalid order expiry")
@@ -492,9 +493,12 @@ func (s *OrderService) RecordExecution(
 		ExecutedAt:  time.Now().UTC(),
 	}
 	order, _, err := s.orders.RecordFill(ctx, request.UserID, request.OrderID, fill,
-		func(order *model.Order, priorFills []model.Fill) error {
+		func(order *model.Order, priorFills []model.Fill, databaseNow time.Time) error {
 			if order.Status != model.OrderStatusOpen && order.Status != model.OrderStatusPartiallyFilled {
 				return ErrOrderNotExecutable
+			}
+			if order.ExpireAt != nil && !databaseNow.Before(*order.ExpireAt) {
+				return ErrOrderExpired
 			}
 			if order.Side != model.OrderSideBuy && order.Side != model.OrderSideSell {
 				return fmt.Errorf("%w: order side is invalid", ErrInvalidExecution)

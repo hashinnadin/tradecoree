@@ -538,7 +538,7 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 	return result.RowsAffected == 1, nil
 }
 
-type FillOrderUpdater func(order *model.Order, priorFills []model.Fill) error
+type FillOrderUpdater func(order *model.Order, priorFills []model.Fill, databaseNow time.Time) error
 
 // RecordFill locks the order, deduplicates the execution, and commits the fill
 // with its order aggregate update in one database transaction.
@@ -586,9 +586,13 @@ func (r *OrderRepository) RecordFill(
 		if err := tx.Where("order_id = ?", orderID).Find(&priorFills).Error; err != nil {
 			return fmt.Errorf("load prior fills: %w", err)
 		}
+		var databaseNow time.Time
+		if err := tx.Raw("SELECT clock_timestamp()").Scan(&databaseNow).Error; err != nil {
+			return fmt.Errorf("read database clock before fill: %w", err)
+		}
 		originalStatus := order.Status
 		originalVersion := order.Version
-		if err := updateOrder(&order, priorFills); err != nil {
+		if err := updateOrder(&order, priorFills, databaseNow); err != nil {
 			return err
 		}
 		if err := model.ValidateOrderStatusTransition(originalStatus, order.Status); err != nil {
