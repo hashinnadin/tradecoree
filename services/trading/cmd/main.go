@@ -2,18 +2,23 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
 	"time"
 
+	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/handler"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"github.com/hashinnadin/TradeCore/services/trading/migrations"
 	"github.com/joho/godotenv"
+	"google.golang.org/grpc"
 )
 
 func main() {
@@ -50,11 +55,44 @@ func main() {
 	recoveryService := service.NewRecoveryService(orderRepo, service.DefaultRecoveryBatchSize)
 	orderService := service.NewOrderService(orderRepo)
 	worker := service.NewOrderExpiryWorker(orderService, interval, 100)
+	port := os.Getenv("TRADING_GRPC_PORT")
+	if port == "" {
+		port = "50053"
+	}
+	listener, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		log.Fatalf("Trading gRPC listener failed on port %s: %v", port, err)
+	}
 	if _, err := runRecoveryBeforeExpiry(ctx, recoveryService, worker, logRecoverySummary); err != nil {
+		_ = listener.Close()
 		log.Fatalf("Trading startup recovery failed; expiry worker was not started: %v", err)
 	}
+	grpcServer := grpc.NewServer()
+	tradingv1.RegisterTradingServiceServer(grpcServer, handler.NewTradingGRPCServer(orderService))
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- grpcServer.Serve(listener) }()
+	log.Printf("Trading gRPC server listening on port %s", port)
 	log.Printf("Trading order expiry worker started with interval %s", interval)
-	<-ctx.Done()
+
+	select {
+	case <-ctx.Done():
+		stopped := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			grpcServer.Stop()
+			<-stopped
+		}
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			log.Printf("Trading gRPC server stopped with error: %v", err)
+		}
+		stop()
+	}
 	log.Println("Trading Service shutting down")
 }
 
