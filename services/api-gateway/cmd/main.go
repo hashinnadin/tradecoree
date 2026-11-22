@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -33,6 +37,13 @@ func main() {
 		log.Fatalf("Failed to connect to Wallet Service: %v", err)
 	}
 	defer walletConn.Close()
+
+	// Connect once to Trading Service and reuse the gRPC connection for orders.
+	tradingClient, tradingConn, tradingConfig, err := client.NewTradingClient()
+	if err != nil {
+		log.Fatalf("Failed to connect to Trading Service: %v", err)
+	}
+	defer tradingConn.Close()
 
 	// Use one Redis connection for both logout and protected-route checks.
 	redisAddr := os.Getenv("REDIS_ADDR")
@@ -64,15 +75,36 @@ func main() {
 	authHandler := authhandler.NewAuthHandler(authClient, accessTokens)
 
 	walletHandler := authhandler.NewWalletHandler(walletClient)
+	tradingHandler := authhandler.NewTradingHandler(tradingClient, tradingConfig.RPCTimeout)
 
 	// Initialize Gin router.
 	r := gin.Default()
 
-	routes.SetupRoutes(r, authHandler, walletHandler, jwtMiddleware)
+	routes.SetupRoutes(r, authHandler, walletHandler, tradingHandler, jwtMiddleware)
 
+	server := &http.Server{Addr: ":8080", Handler: r}
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+	}()
 	log.Println("API Gateway running on :8080")
 
-	if err := r.Run(":8080"); err != nil {
-		log.Fatalf("API Gateway failed: %v", err)
+	shutdownContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case <-shutdownContext.Done():
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("API Gateway graceful shutdown failed: %v", err)
+			_ = server.Close()
+		}
+	case err := <-serveErr:
+		log.Printf("API Gateway failed: %v", err)
+		_ = server.Close()
 	}
+	// Deferred close calls now run for the shared Auth, Wallet, and Trading
+	// gRPC connections after HTTP requests have drained.
 }

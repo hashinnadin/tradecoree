@@ -6,7 +6,7 @@ import (
 )
 
 // SetupRoutes registers the API Gateway's public and protected routes.
-func SetupRoutes(r *gin.Engine, authHandler *authhandler.AuthHandler, walletHandler *authhandler.WalletHandler, jwtMiddleware gin.HandlerFunc) {
+func SetupRoutes(r *gin.Engine, authHandler *authhandler.AuthHandler, walletHandler *authhandler.WalletHandler, tradingHandler *authhandler.TradingHandler, jwtMiddleware gin.HandlerFunc) {
 	// Public health check.
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{
@@ -43,4 +43,13 @@ func SetupRoutes(r *gin.Engine, authHandler *authhandler.AuthHandler, walletHand
 	protected.GET("/wallet/transactions", walletHandler.GetTransactionHistory)
 	protected.POST("/wallet/reserve", walletHandler.ReserveFunds)
 	protected.POST("/wallet/release", walletHandler.ReleaseFunds)
+
+	// Order routes are protected by the same JWT middleware as wallet routes.
+	orders := r.Group("/api/orders")
+	orders.Use(jwtMiddleware)
+	orders.POST("", tradingHandler.CreateOrder)
+	orders.GET("/:id", tradingHandler.GetOrder)
+	orders.GET("", tradingHandler.GetOrderHistory)
+	orders.PATCH("/:id", tradingHandler.ModifyOrder)
+	orders.DELETE("/:id", tradingHandler.CancelOrder)
 }
