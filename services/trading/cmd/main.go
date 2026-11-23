@@ -19,11 +19,16 @@ import (
 	"github.com/hashinnadin/TradeCore/services/trading/migrations"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 func main() {
 	if err := godotenv.Load(".env.trading"); err != nil {
 		log.Println(".env.trading file not found; using environment variables")
+	}
+	grpcTLSConfig, gatewayDNSName, err := config.LoadGRPCServerTLS()
+	if err != nil {
+		log.Fatalf("Trading gRPC TLS configuration failed: %v", err)
 	}
 
 	log.Println("Starting TradeCore Trading Service...")
@@ -67,7 +72,10 @@ func main() {
 		_ = listener.Close()
 		log.Fatalf("Trading startup recovery failed; expiry worker was not started: %v", err)
 	}
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(grpcTLSConfig)),
+		grpc.UnaryInterceptor(handler.GatewayAuthorizationUnaryInterceptor(gatewayDNSName)),
+	)
 	tradingv1.RegisterTradingServiceServer(grpcServer, handler.NewTradingGRPCServer(orderService))
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- grpcServer.Serve(listener) }()
