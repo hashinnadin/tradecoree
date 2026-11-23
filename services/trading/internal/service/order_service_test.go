@@ -241,6 +241,9 @@ func (f *fakeOrderStore) TransitionOrderIfVersion(
 		order.Status = to
 		order.Version++
 		order.UpdatedAt = updatedAt
+		if to == model.OrderStatusOpen {
+			order.AcceptedAt = &updatedAt
+		}
 		if closedAt != nil {
 			order.ClosedAt = closedAt
 		} else if to == model.OrderStatusFilled {
@@ -291,6 +294,7 @@ func (f *fakeOrderStore) RecordFill(
 	if databaseNow.IsZero() {
 		databaseNow = time.Now().UTC()
 	}
+	fill.ExecutedAt = databaseNow.UTC()
 	if err := updateOrder(&updated, prior, databaseNow); err != nil {
 		return nil, false, err
 	}
@@ -1177,7 +1181,7 @@ func TestModifyOrderRepositoryErrors(t *testing.T) {
 	}
 }
 
-func TestTransitionOrderAllowsEveryDefinedTransition(t *testing.T) {
+func TestTransitionOrderAllowsNonExecutionTransitions(t *testing.T) {
 	transitions := []struct {
 		from model.OrderStatus
 		to   model.OrderStatus
@@ -1188,11 +1192,7 @@ func TestTransitionOrderAllowsEveryDefinedTransition(t *testing.T) {
 		{model.OrderStatusReserved, model.OrderStatusOpen},
 		{model.OrderStatusReserved, model.OrderStatusCancelled},
 		{model.OrderStatusReserved, model.OrderStatusRejected},
-		{model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
-		{model.OrderStatusOpen, model.OrderStatusFilled},
 		{model.OrderStatusOpen, model.OrderStatusCancelled},
-		{model.OrderStatusPartiallyFilled, model.OrderStatusPartiallyFilled},
-		{model.OrderStatusPartiallyFilled, model.OrderStatusFilled},
 		{model.OrderStatusPartiallyFilled, model.OrderStatusCancelled},
 	}
 	for _, transition := range transitions {
@@ -1213,6 +1213,59 @@ func TestTransitionOrderAllowsEveryDefinedTransition(t *testing.T) {
 			}
 			if model.IsTerminalOrderStatus(transition.to) && result.ClosedAt == nil {
 				t.Fatalf("terminal status %s did not set ClosedAt", transition.to)
+			}
+			if transition.to == model.OrderStatusOpen && result.AcceptedAt == nil {
+				t.Fatal("opening an order did not set AcceptedAt")
+			}
+		})
+	}
+}
+
+func TestTransitionOrderRequiresExecutionForFillStates(t *testing.T) {
+	for _, nextStatus := range []model.OrderStatus{model.OrderStatusPartiallyFilled, model.OrderStatusFilled} {
+		t.Run(string(nextStatus), func(t *testing.T) {
+			store := newFakeOrderStore()
+			order := &model.Order{
+				ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "transition-execution-" + string(nextStatus),
+				Status: model.OrderStatusOpen, Quantity: 5, Version: 1,
+			}
+			seedFakeOrder(store, order)
+			if _, err := NewOrderService(store).TransitionOrder(
+				context.Background(), order.UserID, order.ID, order.Version, nextStatus,
+			); !errors.Is(err, ErrOrderTransitionRequiresExecution) {
+				t.Fatalf("TransitionOrder() error = %v, want ErrOrderTransitionRequiresExecution", err)
+			}
+			current, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.Status != model.OrderStatusOpen || current.Version != order.Version {
+				t.Fatalf("rejected fill transition changed the order: %+v", current)
+			}
+		})
+	}
+}
+
+func TestTransitionOrderRejectsExpiredOrderActivation(t *testing.T) {
+	for _, transition := range []struct {
+		from model.OrderStatus
+		to   model.OrderStatus
+	}{
+		{from: model.OrderStatusPending, to: model.OrderStatusReserved},
+		{from: model.OrderStatusReserved, to: model.OrderStatusOpen},
+	} {
+		t.Run(string(transition.to), func(t *testing.T) {
+			store := newFakeOrderStore()
+			order := &model.Order{
+				ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "transition-expired-" + string(transition.to),
+				Status: transition.from, Quantity: 3, Version: 1,
+				ExpireAt: timePointer(time.Now().UTC().Add(-time.Second)),
+			}
+			seedFakeOrder(store, order)
+			if _, err := NewOrderService(store).TransitionOrder(
+				context.Background(), order.UserID, order.ID, order.Version, transition.to,
+			); !errors.Is(err, ErrOrderExpired) {
+				t.Fatalf("TransitionOrder() error = %v, want ErrOrderExpired", err)
 			}
 		})
 	}
@@ -1311,6 +1364,8 @@ func TestRecordExecutionPartialFill(t *testing.T) {
 	store := newFakeOrderStore()
 	order := openExecutionOrder(10)
 	seedFakeOrder(store, order)
+	databaseTime := time.Date(2026, time.January, 5, 10, 0, 0, 0, time.UTC)
+	store.recordFillAt = databaseTime
 
 	result, err := NewOrderService(store).RecordExecution(context.Background(), RecordExecutionRequest{
 		UserID: order.UserID, OrderID: order.ID, ExecutionID: "exec-partial-1", Quantity: 4, PricePaise: 20001,
@@ -1320,6 +1375,9 @@ func TestRecordExecutionPartialFill(t *testing.T) {
 	}
 	if result.Status != model.OrderStatusPartiallyFilled || result.FilledQuantity != 4 || result.AverageFillPricePaise == nil || *result.AverageFillPricePaise != 20001 {
 		t.Fatalf("unexpected partial fill result: %+v", result)
+	}
+	if fill := store.fills["exec-partial-1"]; !fill.ExecutedAt.Equal(databaseTime) || !result.UpdatedAt.Equal(databaseTime) {
+		t.Fatalf("fill/order timestamps did not use repository time: fill=%s order=%s want=%s", fill.ExecutedAt, result.UpdatedAt, databaseTime)
 	}
 }
 

@@ -10,8 +10,8 @@ import (
 // Order represents a user's request to buy or sell an instrument.
 type Order struct {
 	ID                    uuid.UUID   `gorm:"type:uuid;primaryKey"`
-	UserID                uuid.UUID   `gorm:"type:uuid;not null;index"`
-	IdempotencyKey        string      `gorm:"type:varchar(100);not null;uniqueIndex:idx_orders_user_idempotency"`
+	UserID                uuid.UUID   `gorm:"type:uuid;not null;index;uniqueIndex:uq_orders_user_idempotency,priority:1"`
+	IdempotencyKey        string      `gorm:"type:varchar(100);not null;uniqueIndex:uq_orders_user_idempotency,priority:2"`
 	RequestHash           string      `gorm:"type:varchar(64);not null"`
 	Symbol                string      `gorm:"type:varchar(20);not null;index"`
 	Side                  OrderSide   `gorm:"type:varchar(10);not null"`

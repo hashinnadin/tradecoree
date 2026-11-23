@@ -18,22 +18,23 @@ import (
 )
 
 var (
-	ErrInvalidOrderInput            = errors.New("invalid order input")
-	ErrInvalidOrderHistory          = errors.New("invalid order history filters")
-	ErrIdempotencyConflict          = errors.New("idempotency key was already used for a different order")
-	ErrOrderNotFound                = errors.New("order not found")
-	ErrOrderCancellationNotAllowed  = errors.New("order cannot be cancelled in its current state")
-	ErrOrderCancellationConflict    = errors.New("order changed while cancellation was in progress")
-	ErrInvalidOrderModification     = errors.New("invalid order modification")
-	ErrOrderModificationNotAllowed  = errors.New("order cannot be modified in its current state")
-	ErrOrderModificationConflict    = errors.New("order was modified concurrently")
-	ErrOrderTransitionConflict      = errors.New("order status changed concurrently")
-	ErrInvalidExecution             = errors.New("invalid execution")
-	ErrOrderNotExecutable           = errors.New("order is not executable")
-	ErrOrderExpired                 = errors.New("order has expired")
-	ErrExecutionIDConflict          = errors.New("execution ID was already used for different details")
-	ErrExecutionHistoryInconsistent = errors.New("order fill history is inconsistent")
-	ErrInvalidOrderExpiry           = errors.New("invalid order expiry")
+	ErrInvalidOrderInput                = errors.New("invalid order input")
+	ErrInvalidOrderHistory              = errors.New("invalid order history filters")
+	ErrIdempotencyConflict              = errors.New("idempotency key was already used for a different order")
+	ErrOrderNotFound                    = errors.New("order not found")
+	ErrOrderCancellationNotAllowed      = errors.New("order cannot be cancelled in its current state")
+	ErrOrderCancellationConflict        = errors.New("order changed while cancellation was in progress")
+	ErrInvalidOrderModification         = errors.New("invalid order modification")
+	ErrOrderModificationNotAllowed      = errors.New("order cannot be modified in its current state")
+	ErrOrderModificationConflict        = errors.New("order was modified concurrently")
+	ErrOrderTransitionConflict          = errors.New("order status changed concurrently")
+	ErrOrderTransitionRequiresExecution = errors.New("fill status transitions must be recorded with an execution")
+	ErrInvalidExecution                 = errors.New("invalid execution")
+	ErrOrderNotExecutable               = errors.New("order is not executable")
+	ErrOrderExpired                     = errors.New("order has expired")
+	ErrExecutionIDConflict              = errors.New("execution ID was already used for different details")
+	ErrExecutionHistoryInconsistent     = errors.New("order fill history is inconsistent")
+	ErrInvalidOrderExpiry               = errors.New("invalid order expiry")
 )
 
 const (
@@ -310,8 +311,9 @@ func (s *OrderService) CancelOrder(
 	return nil, ErrOrderCancellationConflict
 }
 
-// TransitionOrder applies a valid status transition using the order's version
-// as a compare-and-set guard.
+// TransitionOrder applies a non-execution status transition using the order's
+// version as a compare-and-set guard. Fill and expiry transitions use dedicated
+// operations so their related data changes remain atomic.
 func (s *OrderService) TransitionOrder(
 	ctx context.Context,
 	userID uuid.UUID,
@@ -336,8 +338,18 @@ func (s *OrderService) TransitionOrder(
 	if err := model.ValidateOrderStatusTransition(order.Status, to); err != nil {
 		return nil, err
 	}
+	if to == model.OrderStatusPartiallyFilled || to == model.OrderStatusFilled {
+		return nil, ErrOrderTransitionRequiresExecution
+	}
+	if to == model.OrderStatusExpired {
+		return nil, ErrInvalidOrderExpiry
+	}
 
 	updatedAt := time.Now().UTC()
+	if (to == model.OrderStatusReserved || to == model.OrderStatusOpen) &&
+		order.ExpireAt != nil && !updatedAt.Before(*order.ExpireAt) {
+		return nil, ErrOrderExpired
+	}
 	var closedAt *time.Time
 	if model.IsTerminalOrderStatus(to) {
 		closedAt = &updatedAt
@@ -353,6 +365,9 @@ func (s *OrderService) TransitionOrder(
 		closedAt,
 	)
 	if err != nil {
+		if errors.Is(err, repository.ErrOrderExpired) {
+			return nil, ErrOrderExpired
+		}
 		return nil, fmt.Errorf("transition order status: %w", err)
 	}
 	if !updated {
@@ -369,6 +384,9 @@ func (s *OrderService) TransitionOrder(
 	order.UpdatedAt = updatedAt
 	if closedAt != nil {
 		order.ClosedAt = closedAt
+	}
+	if to == model.OrderStatusOpen {
+		order.AcceptedAt = &updatedAt
 	}
 	return order, nil
 }
@@ -490,7 +508,6 @@ func (s *OrderService) RecordExecution(
 		OrderID:     request.OrderID,
 		Quantity:    request.Quantity,
 		PricePaise:  request.PricePaise,
-		ExecutedAt:  time.Now().UTC(),
 	}
 	order, _, err := s.orders.RecordFill(ctx, request.UserID, request.OrderID, fill,
 		func(order *model.Order, priorFills []model.Fill, databaseNow time.Time) error {

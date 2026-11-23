@@ -2,6 +2,7 @@ package repository_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -23,6 +24,18 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	orders := service.NewOrderService(repo)
 	ctx := context.Background()
 	userID := uuid.New()
+	assertOrderConstraintRejects(t, db, model.Order{
+		ID: uuid.New(), UserID: userID, IdempotencyKey: "invalid-limit-" + uuid.NewString(),
+		RequestHash: "constraint-test-hash", Symbol: "INFY", Side: model.OrderSideBuy,
+		Type: model.OrderTypeLimit, Status: model.OrderStatusPending, Quantity: 1,
+		TimeInForce: model.TimeInForceGTC, Version: 1,
+	})
+	assertOrderConstraintRejects(t, db, model.Order{
+		ID: uuid.New(), UserID: userID, IdempotencyKey: "invalid-filled-status-" + uuid.NewString(),
+		RequestHash: "constraint-test-hash", Symbol: "INFY", Side: model.OrderSideBuy,
+		Type: model.OrderTypeMarket, Status: model.OrderStatusFilled, Quantity: 1,
+		TimeInForce: model.TimeInForceGTC, Version: 1,
+	})
 	createdOrderIDs := make([]uuid.UUID, 0, 3)
 	t.Cleanup(func() {
 		if len(createdOrderIDs) == 0 {
@@ -37,6 +50,25 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 			t.Errorf("clean up PostgreSQL fixtures: %v", err)
 		}
 	})
+
+	expiredAt := time.Now().UTC().Add(-time.Second)
+	expiredPending := model.Order{
+		ID: uuid.New(), UserID: userID, IdempotencyKey: "expired-transition-" + uuid.NewString(),
+		RequestHash: "expired-transition-test", Symbol: "INFY", Side: model.OrderSideBuy,
+		Type: model.OrderTypeMarket, TimeInForce: model.TimeInForceGTD, ExpireAt: &expiredAt,
+		Status: model.OrderStatusPending, Quantity: 1, Version: 1,
+	}
+	if err := db.Create(&expiredPending).Error; err != nil {
+		t.Fatalf("create expired transition fixture: %v", err)
+	}
+	createdOrderIDs = append(createdOrderIDs, expiredPending.ID)
+	if _, err := repo.TransitionOrderIfVersion(ctx, userID, expiredPending.ID, expiredPending.Version,
+		expiredPending.Status, model.OrderStatusReserved, time.Now().UTC(), nil); !errors.Is(err, repository.ErrOrderExpired) {
+		t.Fatalf("expired order transition error = %v, want repository.ErrOrderExpired", err)
+	}
+	if err := db.Delete(&model.Order{}, "id = ?", expiredPending.ID).Error; err != nil {
+		t.Fatalf("remove expired transition fixture: %v", err)
+	}
 
 	limitPrice := int64(1250)
 	created, err := orders.CreateOrder(ctx, service.CreateOrderRequest{
@@ -131,19 +163,19 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 		t.Fatalf("persisted fill = %+v, err %v", fill, err)
 	}
 
-	// Advance the worker's supplied clock beyond a future GTD expiry so the test
-	// can verify real conditional expiry persistence without sleeping.
-	expiry := time.Now().UTC().Add(time.Minute)
-	expiring, err := orders.CreateOrder(ctx, service.CreateOrderRequest{
-		UserID: userID, IdempotencyKey: "postgres-persistence-expiry", Symbol: "WIPRO",
-		Side: model.OrderSideSell, Type: model.OrderTypeMarket, Quantity: 2,
-		TimeInForce: model.TimeInForceGTD, ExpireAt: &expiry,
-	})
-	if err != nil {
+	// Insert an already expired row so expiry uses PostgreSQL's clock without sleeping.
+	expiry := time.Now().UTC().Add(-time.Second)
+	expiring := model.Order{
+		ID: uuid.New(), UserID: userID, IdempotencyKey: "postgres-persistence-expiry",
+		RequestHash: "postgres-expiry-hash", Symbol: "WIPRO", Side: model.OrderSideSell,
+		Type: model.OrderTypeMarket, TimeInForce: model.TimeInForceGTD, ExpireAt: &expiry,
+		Status: model.OrderStatusPending, Quantity: 2, Version: 1,
+	}
+	if err := db.Create(&expiring).Error; err != nil {
 		t.Fatalf("create expiring order: %v", err)
 	}
 	createdOrderIDs = append(createdOrderIDs, expiring.ID)
-	expiredCount, err := orders.ExpireOrders(ctx, expiry.Add(time.Second), 10)
+	expiredCount, err := orders.ExpireOrders(ctx, time.Now().UTC(), 10)
 	if err != nil || expiredCount != 1 {
 		t.Fatalf("expire order count = %d, err %v; want 1", expiredCount, err)
 	}
@@ -176,6 +208,7 @@ func openTradingTestDatabase(t *testing.T) *gorm.DB {
 	if host == "" && port == "" && user == "" && password == "" && database == "" {
 		t.Skip("Trading PostgreSQL integration test is not configured")
 	}
+
 	if host == "" || port == "" || user == "" || password == "" || database != "tradecore_order_test" {
 		t.Fatal("Trading integration database configuration is incomplete or not the dedicated tradecore_order_test database")
 	}
@@ -204,6 +237,13 @@ func openTradingTestDatabase(t *testing.T) *gorm.DB {
 		t.Fatalf("apply Trading test migrations: %v", err)
 	}
 	return db
+}
+
+func assertOrderConstraintRejects(t *testing.T, db *gorm.DB, order model.Order) {
+	t.Helper()
+	if err := db.Create(&order).Error; err == nil {
+		t.Fatalf("database accepted invalid order fixture: status=%s type=%s limit=%v filled=%d/%d", order.Status, order.Type, order.LimitPricePaise, order.FilledQuantity, order.Quantity)
+	}
 }
 
 func containsOrder(orders []model.Order, id uuid.UUID) bool {

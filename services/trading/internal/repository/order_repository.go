@@ -18,6 +18,7 @@ var (
 	ErrDuplicateOrderIdempotencyKey = errors.New("order idempotency key already exists for user")
 	ErrDuplicateExecutionID         = errors.New("execution ID already exists with different details")
 	ErrOrderVersionConflict         = errors.New("order was updated by another operation")
+	ErrOrderExpired                 = errors.New("order expired before status transition")
 )
 
 const orderIdempotencyConstraint = "uq_orders_user_idempotency"
@@ -379,7 +380,7 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 // released safely. DAY and GTD have an expiry timestamp; GTC never does.
 func (r *OrderRepository) GetExpiredOrders(
 	ctx context.Context,
-	now time.Time,
+	_ time.Time,
 	limit int,
 ) ([]model.Order, error) {
 	if limit <= 0 {
@@ -387,9 +388,8 @@ func (r *OrderRepository) GetExpiredOrders(
 	}
 	var orders []model.Order
 	err := r.db.WithContext(ctx).
-		Where("time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= ? AND status IN ?",
+		Where("time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= clock_timestamp() AND status IN ?",
 			[]model.TimeInForce{model.TimeInForceDay, model.TimeInForceGTD},
-			now,
 			[]model.OrderStatus{model.OrderStatusPending, model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
 		).
 		Order("expire_at ASC").
@@ -409,24 +409,23 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 	orderID uuid.UUID,
 	expectedVersion int64,
 	from model.OrderStatus,
-	now time.Time,
+	_ time.Time,
 ) (bool, error) {
 	if err := model.ValidateOrderStatusTransition(from, model.OrderStatusExpired); err != nil {
 		return false, err
 	}
 	result := r.db.WithContext(ctx).
 		Model(&model.Order{}).
-		Where("id = ? AND version = ? AND status = ? AND time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= ?",
+		Where("id = ? AND version = ? AND status = ? AND time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= clock_timestamp()",
 			orderID,
 			expectedVersion,
 			from,
 			[]model.TimeInForce{model.TimeInForceDay, model.TimeInForceGTD},
-			now,
 		).
 		Updates(map[string]interface{}{
 			"status":     model.OrderStatusExpired,
-			"closed_at":  now,
-			"updated_at": now,
+			"closed_at":  gorm.Expr("clock_timestamp()"),
+			"updated_at": gorm.Expr("clock_timestamp()"),
 			"version":    gorm.Expr("version + 1"),
 		})
 	if result.Error != nil {
@@ -490,7 +489,7 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 	if closedAt != nil {
 		updates["closed_at"] = closedAt
 	}
-	result := r.db.WithContext(ctx).
+	query := r.db.WithContext(ctx).
 		Model(&model.Order{}).
 		Where(
 			"id = ? AND user_id = ? AND version = ? AND status = ?",
@@ -498,10 +497,33 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 			userID,
 			expectedVersion,
 			from,
-		).
-		Updates(updates)
+		)
+	if to == model.OrderStatusOpen {
+		updates["accepted_at"] = updatedAt
+		query = query.Where("expire_at IS NULL OR expire_at > clock_timestamp()")
+	}
+	if to == model.OrderStatusReserved {
+		query = query.Where("expire_at IS NULL OR expire_at > clock_timestamp()")
+	}
+	result := query.Updates(updates)
 	if result.Error != nil {
 		return false, fmt.Errorf("transition order status: %w", result.Error)
+	}
+	if result.RowsAffected == 0 && (to == model.OrderStatusReserved || to == model.OrderStatusOpen) {
+		var expired bool
+		if err := r.db.WithContext(ctx).Raw(
+			`SELECT EXISTS (
+				SELECT 1 FROM orders
+				WHERE id = ? AND user_id = ? AND version = ? AND status = ?
+				  AND expire_at IS NOT NULL AND expire_at <= clock_timestamp()
+			)`,
+			orderID, userID, expectedVersion, from,
+		).Scan(&expired).Error; err != nil {
+			return false, fmt.Errorf("check order expiry after transition conflict: %w", err)
+		}
+		if expired {
+			return false, ErrOrderExpired
+		}
 	}
 	return result.RowsAffected == 1, nil
 }
@@ -590,6 +612,7 @@ func (r *OrderRepository) RecordFill(
 		if err := tx.Raw("SELECT clock_timestamp()").Scan(&databaseNow).Error; err != nil {
 			return fmt.Errorf("read database clock before fill: %w", err)
 		}
+		fill.ExecutedAt = databaseNow.UTC()
 		originalStatus := order.Status
 		originalVersion := order.Version
 		if err := updateOrder(&order, priorFills, databaseNow); err != nil {
