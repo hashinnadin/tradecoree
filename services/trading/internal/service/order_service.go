@@ -691,6 +691,20 @@ func validateCreateOrderRequest(request CreateOrderRequest) error {
 	if !validSymbolPattern.MatchString(request.Symbol) {
 		return fmt.Errorf("%w: symbol must be 1-20 uppercase letters, digits, or .&- characters", ErrInvalidOrderInput)
 	}
+	if request.Quantity <= 0 {
+		return fmt.Errorf("%w: quantity must be greater than zero", ErrInvalidOrderInput)
+	}
+	if request.Type == model.OrderTypeLimit &&
+		request.LimitPricePaise != nil &&
+		*request.LimitPricePaise > 0 {
+
+		price := *request.LimitPricePaise
+		const maxInt64 = int64(1<<63 - 1)
+
+		if request.Quantity > maxInt64/price {
+			return fmt.Errorf("%w: order amount exceeds maximum supported value", ErrInvalidOrderInput)
+		}
+	}
 	switch request.Side {
 	case model.OrderSideBuy, model.OrderSideSell:
 	default:
