@@ -63,7 +63,7 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	}
 	createdOrderIDs = append(createdOrderIDs, expiredPending.ID)
 	if _, err := repo.TransitionOrderIfVersion(ctx, userID, expiredPending.ID, expiredPending.Version,
-		expiredPending.Status, model.OrderStatusReserved, time.Now().UTC(), nil); !errors.Is(err, repository.ErrOrderExpired) {
+		expiredPending.Status, model.OrderStatusReserved); !errors.Is(err, repository.ErrOrderExpired) {
 		t.Fatalf("expired order transition error = %v, want repository.ErrOrderExpired", err)
 	}
 	if err := db.Delete(&model.Order{}, "id = ?", expiredPending.ID).Error; err != nil {
@@ -114,9 +114,15 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	if err != nil || modified.Quantity != newQuantity || modified.Version != 2 {
 		t.Fatalf("modify order = %+v, err %v", modified, err)
 	}
+	if modified.UpdatedAt.IsZero() {
+		t.Fatalf("modify order did not persist updated_at: %+v", modified)
+	}
 	cancelled, err := orders.CancelOrder(ctx, userID, created.ID)
 	if err != nil || cancelled.Status != model.OrderStatusCancelled || cancelled.Version != 3 {
 		t.Fatalf("cancel order = %+v, err %v", cancelled, err)
+	}
+	if cancelled.ClosedAt == nil || cancelled.UpdatedAt.IsZero() {
+		t.Fatalf("cancel order did not persist closed_at/updated_at: %+v", cancelled)
 	}
 	storedCancelled, err := repo.GetOrderByID(ctx, created.ID)
 	if err != nil || storedCancelled.Status != model.OrderStatusCancelled || storedCancelled.Version != 3 {
@@ -142,6 +148,9 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open fill order: %v", err)
 	}
+	if open.AcceptedAt == nil || open.UpdatedAt.IsZero() {
+		t.Fatalf("open order did not persist accepted_at/updated_at: %+v", open)
+	}
 	fillRequest := service.RecordExecutionRequest{
 		UserID: userID, OrderID: market.ID, ExecutionID: "postgres-persistence-exec",
 		Quantity: 4, PricePaise: 1100,
@@ -149,6 +158,12 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	partial, err := orders.RecordExecution(ctx, fillRequest)
 	if err != nil || partial.Status != model.OrderStatusPartiallyFilled || partial.FilledQuantity != 4 || partial.Version != open.Version+1 {
 		t.Fatalf("record partial execution = %+v, err %v", partial, err)
+	}
+	if partial.UpdatedAt.IsZero() {
+		t.Fatalf("record execution did not persist updated_at: %+v", partial)
+	}
+	if partial.ClosedAt != nil {
+		t.Fatalf("partial fill should not set closed_at: %+v", partial)
 	}
 	duplicate, err := orders.RecordExecution(ctx, fillRequest)
 	if err != nil || duplicate.FilledQuantity != 4 || duplicate.Version != partial.Version {
@@ -182,6 +197,9 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	storedExpired, err := repo.GetOrderByID(ctx, expiring.ID)
 	if err != nil || storedExpired.Status != model.OrderStatusExpired || storedExpired.Version != expiring.Version+1 {
 		t.Fatalf("stored expired order = %+v, err %v", storedExpired, err)
+	}
+	if storedExpired.ClosedAt == nil || storedExpired.UpdatedAt.IsZero() {
+		t.Fatalf("expire order did not persist closed_at/updated_at: %+v", storedExpired)
 	}
 
 	recovery, err := service.NewRecoveryService(repo, 2).Run(ctx)

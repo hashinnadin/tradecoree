@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -142,7 +143,6 @@ func (f *fakeOrderStore) CancelOrderIfVersion(
 	userID uuid.UUID,
 	orderID uuid.UUID,
 	expectedVersion int64,
-	closedAt time.Time,
 ) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -162,6 +162,7 @@ func (f *fakeOrderStore) CancelOrderIfVersion(
 		if order.Version != expectedVersion || !isOrderCancellable(order.Status) {
 			return false, nil
 		}
+		closedAt := time.Now().UTC()
 		order.Status = model.OrderStatusCancelled
 		order.ClosedAt = &closedAt
 		order.UpdatedAt = closedAt
@@ -178,7 +179,6 @@ func (f *fakeOrderStore) ModifyOrderIfVersion(
 	expectedVersion int64,
 	quantity int64,
 	limitPricePaise *int64,
-	updatedAt time.Time,
 ) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -198,6 +198,7 @@ func (f *fakeOrderStore) ModifyOrderIfVersion(
 		if order.Version != expectedVersion || order.Status != model.OrderStatusPending {
 			return false, nil
 		}
+		updatedAt := time.Now().UTC()
 		order.Quantity = quantity
 		order.LimitPricePaise = copyInt64(limitPricePaise)
 		order.UpdatedAt = updatedAt
@@ -214,8 +215,6 @@ func (f *fakeOrderStore) TransitionOrderIfVersion(
 	expectedVersion int64,
 	from model.OrderStatus,
 	to model.OrderStatus,
-	updatedAt time.Time,
-	closedAt *time.Time,
 ) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -238,15 +237,14 @@ func (f *fakeOrderStore) TransitionOrderIfVersion(
 		if err := model.ValidateOrderStatusTransition(from, to); err != nil {
 			return false, err
 		}
+		updatedAt := time.Now().UTC()
 		order.Status = to
 		order.Version++
 		order.UpdatedAt = updatedAt
 		if to == model.OrderStatusOpen {
 			order.AcceptedAt = &updatedAt
 		}
-		if closedAt != nil {
-			order.ClosedAt = closedAt
-		} else if to == model.OrderStatusFilled {
+		if model.IsTerminalOrderStatus(to) {
 			order.ClosedAt = &updatedAt
 		}
 		return true, nil
@@ -416,6 +414,8 @@ func validCreateOrderRequest() CreateOrderRequest {
 
 func TestCreateOrderValidation(t *testing.T) {
 	zeroPrice := int64(0)
+	overflowPrice := int64(2)
+	overflowQuantity := int64(math.MaxInt64)
 	valid := validCreateOrderRequest()
 	tests := []struct {
 		name   string
@@ -430,6 +430,11 @@ func TestCreateOrderValidation(t *testing.T) {
 		{name: "market with limit", change: func(r *CreateOrderRequest) { r.LimitPricePaise = &zeroPrice }},
 		{name: "limit without price", change: func(r *CreateOrderRequest) { r.Type = model.OrderTypeLimit }},
 		{name: "limit with nonpositive price", change: func(r *CreateOrderRequest) { r.Type = model.OrderTypeLimit; r.LimitPricePaise = &zeroPrice }},
+		{name: "limit amount overflow", change: func(r *CreateOrderRequest) {
+			r.Type = model.OrderTypeLimit
+			r.LimitPricePaise = &overflowPrice
+			r.Quantity = overflowQuantity
+		}},
 		{name: "empty idempotency key", change: func(r *CreateOrderRequest) { r.IdempotencyKey = "" }},
 		{name: "idempotency key too long", change: func(r *CreateOrderRequest) { r.IdempotencyKey = string(make([]byte, 101)) }},
 	}

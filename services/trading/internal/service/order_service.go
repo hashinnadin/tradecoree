@@ -53,9 +53,9 @@ type OrderStore interface {
 	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
 	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
 	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
-	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, time.Time) (bool, error)
-	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, time.Time) (bool, error)
-	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus, time.Time, *time.Time) (bool, error)
+	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64) (bool, error)
+	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64) (bool, error)
+	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus) (bool, error)
 	RecordFill(context.Context, uuid.UUID, uuid.UUID, *model.Fill, repository.FillOrderUpdater) (*model.Order, bool, error)
 	GetExpiredOrders(context.Context, time.Time, int) ([]model.Order, error)
 	ExpireOrderIfVersion(context.Context, uuid.UUID, int64, model.OrderStatus, time.Time) (bool, error)
@@ -282,17 +282,16 @@ func (s *OrderService) CancelOrder(
 		return nil, ErrOrderCancellationNotAllowed
 	}
 
-	closedAt := time.Now().UTC()
-	updated, err := s.orders.CancelOrderIfVersion(ctx, userID, orderID, order.Version, closedAt)
+	updated, err := s.orders.CancelOrderIfVersion(ctx, userID, orderID, order.Version)
 	if err != nil {
 		return nil, fmt.Errorf("cancel order: %w", err)
 	}
 	if updated {
-		order.Status = model.OrderStatusCancelled
-		order.ClosedAt = &closedAt
-		order.UpdatedAt = closedAt
-		order.Version++
-		return order, nil
+		current, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+		if err != nil {
+			return nil, fmt.Errorf("reload order after cancellation: %w", err)
+		}
+		return current, nil
 	}
 
 	current, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
@@ -350,10 +349,6 @@ func (s *OrderService) TransitionOrder(
 		order.ExpireAt != nil && !updatedAt.Before(*order.ExpireAt) {
 		return nil, ErrOrderExpired
 	}
-	var closedAt *time.Time
-	if model.IsTerminalOrderStatus(to) {
-		closedAt = &updatedAt
-	}
 	updated, err := s.orders.TransitionOrderIfVersion(
 		ctx,
 		userID,
@@ -361,8 +356,6 @@ func (s *OrderService) TransitionOrder(
 		expectedVersion,
 		order.Status,
 		to,
-		updatedAt,
-		closedAt,
 	)
 	if err != nil {
 		if errors.Is(err, repository.ErrOrderExpired) {
@@ -379,14 +372,9 @@ func (s *OrderService) TransitionOrder(
 		return nil, ErrOrderTransitionConflict
 	}
 
-	order.Status = to
-	order.Version++
-	order.UpdatedAt = updatedAt
-	if closedAt != nil {
-		order.ClosedAt = closedAt
-	}
-	if to == model.OrderStatusOpen {
-		order.AcceptedAt = &updatedAt
+	order, err = s.orders.GetOrderByUserID(ctx, orderID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("reload order after transition: %w", err)
 	}
 	return order, nil
 }
@@ -451,7 +439,6 @@ func (s *OrderService) ModifyOrder(
 		return nil, fmt.Errorf("%w: LIMIT orders require a positive limit price", ErrInvalidOrderModification)
 	}
 
-	updatedAt := time.Now().UTC()
 	updated, err := s.orders.ModifyOrderIfVersion(
 		ctx,
 		userID,
@@ -459,17 +446,16 @@ func (s *OrderService) ModifyOrder(
 		expectedVersion,
 		newQuantity,
 		newLimitPricePaise,
-		updatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("modify order: %w", err)
 	}
 	if updated {
-		order.Quantity = newQuantity
-		order.LimitPricePaise = newLimitPricePaise
-		order.UpdatedAt = updatedAt
-		order.Version++
-		return order, nil
+		current, err := s.orders.GetOrderByUserID(ctx, orderID, userID)
+		if err != nil {
+			return nil, fmt.Errorf("reload order after modification: %w", err)
+		}
+		return current, nil
 	}
 
 	current, err := s.orders.GetOrderByUserID(ctx, orderID, userID)

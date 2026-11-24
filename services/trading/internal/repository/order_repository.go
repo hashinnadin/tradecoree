@@ -435,13 +435,14 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 }
 
 // CancelOrderIfVersion atomically cancels an eligible order if its owner,
-// status, and version still match the values read by the caller.
+// status, and version still match the values read by the caller. closed_at and
+// updated_at are stamped with PostgreSQL's clock_timestamp() so persisted
+// timestamps come from the database, not the application server.
 func (r *OrderRepository) CancelOrderIfVersion(
 	ctx context.Context,
 	userID uuid.UUID,
 	orderID uuid.UUID,
 	expectedVersion int64,
-	closedAt time.Time,
 ) (bool, error) {
 	eligibleStatuses := model.OrderStatusesThatCanTransitionTo(model.OrderStatusCancelled)
 	result := r.db.WithContext(ctx).
@@ -455,8 +456,8 @@ func (r *OrderRepository) CancelOrderIfVersion(
 		).
 		Updates(map[string]interface{}{
 			"status":     model.OrderStatusCancelled,
-			"closed_at":  closedAt,
-			"updated_at": closedAt,
+			"closed_at":  gorm.Expr("clock_timestamp()"),
+			"updated_at": gorm.Expr("clock_timestamp()"),
 			"version":    gorm.Expr("version + 1"),
 		})
 	if result.Error != nil {
@@ -466,7 +467,9 @@ func (r *OrderRepository) CancelOrderIfVersion(
 }
 
 // TransitionOrderIfVersion atomically changes an order status only when its
-// owner, source status, and version still match.
+// owner, source status, and version still match. updated_at, accepted_at, and
+// closed_at (for terminal statuses) are stamped with PostgreSQL's
+// clock_timestamp() so persisted timestamps come from the database.
 func (r *OrderRepository) TransitionOrderIfVersion(
 	ctx context.Context,
 	userID uuid.UUID,
@@ -474,8 +477,6 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 	expectedVersion int64,
 	from model.OrderStatus,
 	to model.OrderStatus,
-	updatedAt time.Time,
-	closedAt *time.Time,
 ) (bool, error) {
 	if err := model.ValidateOrderStatusTransition(from, to); err != nil {
 		return false, err
@@ -483,11 +484,14 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 
 	updates := map[string]interface{}{
 		"status":     to,
-		"updated_at": updatedAt,
+		"updated_at": gorm.Expr("clock_timestamp()"),
 		"version":    gorm.Expr("version + 1"),
 	}
-	if closedAt != nil {
-		updates["closed_at"] = closedAt
+	if model.IsTerminalOrderStatus(to) {
+		updates["closed_at"] = gorm.Expr("clock_timestamp()")
+	}
+	if to == model.OrderStatusOpen {
+		updates["accepted_at"] = gorm.Expr("clock_timestamp()")
 	}
 	query := r.db.WithContext(ctx).
 		Model(&model.Order{}).
@@ -499,7 +503,6 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 			from,
 		)
 	if to == model.OrderStatusOpen {
-		updates["accepted_at"] = updatedAt
 		query = query.Where("expire_at IS NULL OR expire_at > clock_timestamp()")
 	}
 	if to == model.OrderStatusReserved {
@@ -529,7 +532,9 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 }
 
 // ModifyOrderIfVersion updates only quantity and limit price while the order
-// remains PENDING at the expected version.
+// remains PENDING at the expected version. updated_at is stamped with
+// PostgreSQL's clock_timestamp() so the persisted timestamp comes from the
+// database.
 func (r *OrderRepository) ModifyOrderIfVersion(
 	ctx context.Context,
 	userID uuid.UUID,
@@ -537,7 +542,6 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 	expectedVersion int64,
 	quantity int64,
 	limitPricePaise *int64,
-	updatedAt time.Time,
 ) (bool, error) {
 	result := r.db.WithContext(ctx).
 		Model(&model.Order{}).
@@ -551,7 +555,7 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 		Updates(map[string]interface{}{
 			"quantity":          quantity,
 			"limit_price_paise": limitPricePaise,
-			"updated_at":        updatedAt,
+			"updated_at":        gorm.Expr("clock_timestamp()"),
 			"version":           gorm.Expr("version + 1"),
 		})
 	if result.Error != nil {
