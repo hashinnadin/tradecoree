@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net"
 	"os"
+	"time"
 
 	authv1 "github.com/hashinnadin/TradeCore/services/auth/gen/auth/v1"
 	"github.com/hashinnadin/TradeCore/services/auth/internal/config"
@@ -12,6 +14,7 @@ import (
 	"github.com/hashinnadin/TradeCore/services/auth/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/auth/internal/service"
 	"github.com/joho/godotenv"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 )
 
@@ -29,6 +32,10 @@ func main() {
 	googleClientID := config.Load().GoogleClientID
 	if googleClientID == "" {
 		log.Fatal("GOOGLE_CLIENT_ID is required")
+	}
+	emailOTPConfig, err := config.LoadEmailOTPConfig()
+	if err != nil {
+		log.Fatalf("Email verification configuration failed: %v", err)
 	}
 
 	// Connect to PostgreSQL
@@ -57,6 +64,45 @@ func main() {
 
 	log.Println("Auth database migration completed")
 
+	redisClient := redis.NewClient(&redis.Options{
+		Addr:     emailOTPConfig.RedisAddr,
+		Password: emailOTPConfig.RedisPassword,
+	})
+	defer redisClient.Close()
+	redisCtx, redisCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := redisClient.Ping(redisCtx).Err(); err != nil {
+		redisCancel()
+		log.Fatalf("Auth Redis connection failed: %v", err)
+	}
+	redisCancel()
+
+	emailSender, err := service.NewSMTPEmailSender(service.SMTPEmailConfig{
+		Host:     emailOTPConfig.SMTPHost,
+		Port:     emailOTPConfig.SMTPPort,
+		Username: emailOTPConfig.SMTPUsername,
+		Password: emailOTPConfig.SMTPPassword,
+		From:     emailOTPConfig.SMTPFrom,
+		Timeout:  emailOTPConfig.SMTPTimeout,
+	})
+	if err != nil {
+		log.Fatalf("Email sender initialization failed: %v", err)
+	}
+	emailOTPService, err := service.NewEmailOTPService(
+		repository.NewRedisOTPStore(redisClient),
+		emailSender,
+		service.EmailOTPOptions{
+			HMACKey:        emailOTPConfig.HMACKey,
+			TTL:            emailOTPConfig.TTL,
+			ResendCooldown: emailOTPConfig.ResendCooldown,
+			ResendWindow:   emailOTPConfig.ResendWindow,
+			MaxAttempts:    emailOTPConfig.MaxAttempts,
+			MaxResends:     emailOTPConfig.MaxResends,
+		},
+	)
+	if err != nil {
+		log.Fatalf("Email verification initialization failed: %v", err)
+	}
+
 	// Initialize JWT Manager
 	jwtManager, err := service.NewJWTManager(
 		jwtConfig.PrivateKeyPath,
@@ -84,7 +130,7 @@ func main() {
 	userRepository := repository.NewUserRepository(db)
 	refreshTokenRepository := repository.NewRefreshTokenRepository(db)
 	refreshTokenService := service.NewRefreshTokenService(refreshTokenRepository)
-	authService := service.NewAuthService(userRepository, refreshTokenService)
+	authService := service.NewAuthService(userRepository, refreshTokenService, emailOTPService)
 	authServer := handler.NewAuthGRPCServer(authService, refreshTokenService, jwtManager, googleClientID)
 	authv1.RegisterAuthServiceServer(grpcServer, authServer)
 

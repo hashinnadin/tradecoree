@@ -705,6 +705,7 @@ func isDuplicateExecutionConstraint(err error) bool {
 	if errors.Is(err, gorm.ErrDuplicatedKey) {
 		return true
 	}
+
 	var postgresErr *pgconn.PgError
 	return errors.As(err, &postgresErr) &&
 		postgresErr.Code == "23505" &&

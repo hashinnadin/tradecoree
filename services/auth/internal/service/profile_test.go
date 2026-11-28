@@ -13,7 +13,7 @@ import (
 type profileUserStore struct{ user *model.User }
 
 func (s *profileUserStore) FindByEmail(_ context.Context, email string) (*model.User, error) {
-	if s.user.Email != email {
+	if s.user == nil || s.user.Email != email {
 		return nil, gorm.ErrRecordNotFound
 	}
 	return s.user, nil
@@ -26,6 +26,13 @@ func (s *profileUserStore) FindByID(_ context.Context, id string) (*model.User, 
 }
 func (s *profileUserStore) Create(_ context.Context, user *model.User) error {
 	s.user = user
+	return nil
+}
+func (s *profileUserStore) ActivateEmail(_ context.Context, id string) error {
+	if s.user.ID.String() != id || s.user.Status != model.UserStatusPendingEmail {
+		return gorm.ErrRecordNotFound
+	}
+	s.user.Status = model.UserStatusActive
 	return nil
 }
 func (s *profileUserStore) FindGoogleUserBySubject(context.Context, string) (*model.User, error) {
@@ -63,7 +70,7 @@ func newProfileTestService(t *testing.T, password string) (*AuthService, *profil
 	store := &profileUserStore{user: &model.User{
 		ID: uuid.New(), Email: "user@example.com", FullName: "Original Name", Status: "active", PasswordHash: hash,
 	}}
-	return NewAuthService(store, nil), store
+	return NewAuthService(store, nil, nil), store
 }
 
 func TestGetAndUpdateProfile(t *testing.T) {

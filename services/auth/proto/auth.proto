@@ -8,6 +8,12 @@ service AuthService {
   // User registration
   rpc Register(RegisterRequest) returns (RegisterResponse);
 
+  // Verify a registration email address.
+  rpc VerifyEmail(VerifyEmailRequest) returns (VerifyEmailResponse);
+
+  // Resend an email verification code.
+  rpc ResendEmailOTP(ResendEmailOTPRequest) returns (ResendEmailOTPResponse);
+
   // User login
   rpc Login(LoginRequest) returns (LoginResponse);
 
@@ -37,6 +43,25 @@ message RegisterRequest {
 message RegisterResponse {
   string user_id = 1;
   string email = 2;
+  bool email_verification_required = 3;
+  bool verification_email_sent = 4;
+}
+
+message VerifyEmailRequest {
+  string user_id = 1;
+  string otp = 2;
+}
+
+message VerifyEmailResponse {
+  bool success = 1;
+}
+
+message ResendEmailOTPRequest {
+  string user_id = 1;
+}
+
+message ResendEmailOTPResponse {
+  bool accepted = 1;
 }
 
 // Login

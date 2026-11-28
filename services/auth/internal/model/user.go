@@ -7,6 +7,11 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	UserStatusActive       = "active"
+	UserStatusPendingEmail = "pending_email"
+)
+
 type User struct {
 	ID           uuid.UUID      `gorm:"type:uuid;primaryKey" json:"id"`
 	FullName     string         `gorm:"not null" json:"full_name"`

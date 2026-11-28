@@ -59,9 +59,53 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, gin.H{
-		"user_id": result.GetUserId(),
-		"email":   result.GetEmail(),
+		"user_id":                     result.GetUserId(),
+		"email":                       result.GetEmail(),
+		"email_verification_required": result.GetEmailVerificationRequired(),
+		"verification_email_sent":     result.GetVerificationEmailSent(),
 	})
+}
+
+type verifyEmailRequest struct {
+	UserID string `json:"user_id" binding:"required"`
+	OTP    string `json:"otp" binding:"required,len=6,numeric"`
+}
+
+func (h *AuthHandler) VerifyEmail(c *gin.Context) {
+	var req verifyEmailRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.WriteError(c, http.StatusBadRequest, "user_id and a six-digit otp are required")
+		return
+	}
+	result, err := h.authClient.VerifyEmail(c.Request.Context(), &authv1.VerifyEmailRequest{
+		UserId: req.UserID,
+		Otp:    req.OTP,
+	})
+	if err != nil {
+		response.HandleGRPCError(c, "VerifyEmail", err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": result.GetSuccess()})
+}
+
+type resendEmailOTPRequest struct {
+	UserID string `json:"user_id" binding:"required"`
+}
+
+func (h *AuthHandler) ResendEmailOTP(c *gin.Context) {
+	var req resendEmailOTPRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.WriteError(c, http.StatusBadRequest, "user_id is required")
+		return
+	}
+	result, err := h.authClient.ResendEmailOTP(c.Request.Context(), &authv1.ResendEmailOTPRequest{
+		UserId: req.UserID,
+	})
+	if err != nil {
+		response.HandleGRPCError(c, "ResendEmailOTP", err)
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"accepted": result.GetAccepted()})
 }
 
 // -------------------- LOGIN --------------------

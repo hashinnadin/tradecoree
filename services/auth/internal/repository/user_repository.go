@@ -112,6 +112,21 @@ func (r *UserRepository) Create(
 	return nil
 }
 
+// ActivateEmail changes only a pending account to active after code verification.
+func (r *UserRepository) ActivateEmail(ctx context.Context, userID string) error {
+	result := r.db.WithContext(ctx).
+		Model(&model.User{}).
+		Where("id = ? AND status = ?", userID, model.UserStatusPendingEmail).
+		Update("status", model.UserStatusActive)
+	if result.Error != nil {
+		return fmt.Errorf("activate email-verified user: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
 // FindGoogleUserBySubject resolves a Google identity through its stable subject.
 func (r *UserRepository) FindGoogleUserBySubject(ctx context.Context, subject string) (*model.User, error) {
 	var identity model.GoogleIdentity

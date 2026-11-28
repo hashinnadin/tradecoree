@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,6 +50,29 @@ func TestProfileRoutesAreRegisteredBehindAuthentication(t *testing.T) {
 			router.ServeHTTP(response, request)
 			if response.Code != http.StatusUnauthorized {
 				t.Fatalf("status = %d, want protected route status %d", response.Code, http.StatusUnauthorized)
+			}
+		})
+	}
+}
+
+func TestEmailVerificationRoutesArePublic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	SetupRoutes(router, nil, nil, authhandler.NewTradingHandler(nil, 0), func(c *gin.Context) {
+		c.AbortWithStatus(http.StatusUnauthorized)
+	})
+
+	for _, path := range []string{
+		"/api/v1/auth/verify-email",
+		"/api/v1/auth/resend-email-otp",
+	} {
+		t.Run(path, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want public handler validation status 400", response.Code)
 			}
 		})
 	}

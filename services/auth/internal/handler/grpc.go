@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -134,12 +135,21 @@ func (s *AuthGRPCServer) Register(
 		fullName,
 	)
 	if err != nil {
+		if userID != uuid.Nil {
+			log.Printf("registration verification email delivery failed: %v", err)
+			return &authv1.RegisterResponse{
+				UserId:                    userID.String(),
+				Email:                     strings.ToLower(strings.TrimSpace(email)),
+				EmailVerificationRequired: true,
+				VerificationEmailSent:     false,
+			}, nil
+		}
 		switch {
 		case errors.Is(err, service.ErrInvalidInput):
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 
 		case errors.Is(err, service.ErrEmailExists):
-			return nil, status.Error(codes.AlreadyExists, "email already registered")
+			return nil, status.Error(codes.AlreadyExists, "registration could not be completed")
 
 		default:
 			return nil, status.Error(codes.Internal, "registration failed")
@@ -147,9 +157,56 @@ func (s *AuthGRPCServer) Register(
 	}
 
 	return &authv1.RegisterResponse{
-		UserId: userID.String(),
-		Email:  strings.ToLower(strings.TrimSpace(email)),
+		UserId:                    userID.String(),
+		Email:                     strings.ToLower(strings.TrimSpace(email)),
+		EmailVerificationRequired: true,
+		VerificationEmailSent:     true,
 	}, nil
+}
+
+func (s *AuthGRPCServer) VerifyEmail(
+	ctx context.Context,
+	req *authv1.VerifyEmailRequest,
+) (*authv1.VerifyEmailResponse, error) {
+	userID := strings.TrimSpace(req.GetUserId())
+	code := strings.TrimSpace(req.GetOtp())
+	if userID == "" || code == "" {
+		return nil, status.Error(codes.InvalidArgument, "user_id and otp are required")
+	}
+	if err := s.authService.VerifyEmail(ctx, userID, code); err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidEmailOTP):
+			return nil, status.Error(codes.Unauthenticated, "invalid or expired verification code")
+		case errors.Is(err, service.ErrInvalidInput):
+			return nil, status.Error(codes.InvalidArgument, "invalid verification request")
+		default:
+			log.Printf("email verification operation failed: %v", err)
+			return nil, status.Error(codes.Unavailable, "email verification is temporarily unavailable")
+		}
+	}
+	return &authv1.VerifyEmailResponse{Success: true}, nil
+}
+
+func (s *AuthGRPCServer) ResendEmailOTP(
+	ctx context.Context,
+	req *authv1.ResendEmailOTPRequest,
+) (*authv1.ResendEmailOTPResponse, error) {
+	userID := strings.TrimSpace(req.GetUserId())
+	if userID == "" {
+		return nil, status.Error(codes.InvalidArgument, "user_id is required")
+	}
+	if err := s.authService.ResendEmailOTP(ctx, userID); err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			return nil, status.Error(codes.InvalidArgument, "invalid resend request")
+		case errors.Is(err, service.ErrEmailOTPCooldown), errors.Is(err, service.ErrEmailOTPResendRate):
+			return nil, status.Error(codes.ResourceExhausted, "verification email resend limit reached")
+		default:
+			log.Printf("verification email resend failed: %v", err)
+			return nil, status.Error(codes.Unavailable, "verification email could not be sent")
+		}
+	}
+	return &authv1.ResendEmailOTPResponse{Accepted: true}, nil
 }
 
 // Login authenticates a user and returns access and refresh tokens.
@@ -180,6 +237,9 @@ func (s *AuthGRPCServer) Login(
 
 		case errors.Is(err, service.ErrInvalidCredentials):
 			return nil, status.Error(codes.Unauthenticated, "invalid email or password")
+
+		case errors.Is(err, service.ErrEmailNotVerified):
+			return nil, status.Error(codes.FailedPrecondition, "email verification is required")
 
 		case errors.Is(err, service.ErrInactiveAccount):
 			return nil, status.Error(codes.PermissionDenied, "account is not active")

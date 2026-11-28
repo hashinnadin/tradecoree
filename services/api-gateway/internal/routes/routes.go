@@ -17,6 +17,8 @@ func SetupRoutes(r *gin.Engine, authHandler *authhandler.AuthHandler, walletHand
 
 	// Public authentication routes.
 	r.POST("/api/v1/auth/register", authHandler.Register)
+	r.POST("/api/v1/auth/verify-email", authHandler.VerifyEmail)
+	r.POST("/api/v1/auth/resend-email-otp", authHandler.ResendEmailOTP)
 	r.POST("/api/v1/auth/login", authHandler.Login)
 	r.POST("/api/v1/auth/google", authHandler.GoogleLogin)
 	r.POST("/api/v1/auth/refresh", authHandler.RefreshToken)
