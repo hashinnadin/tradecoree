@@ -32,6 +32,8 @@ var (
 	ErrInvalidExecution                 = errors.New("invalid execution")
 	ErrOrderNotExecutable               = errors.New("order is not executable")
 	ErrOrderExpired                     = errors.New("order has expired")
+	ErrWalletReservationRequired        = errors.New("LIMIT BUY orders must be reserved through the Wallet operation worker")
+	ErrLimitBuyActivationNotSupported   = errors.New("LIMIT BUY orders cannot be opened before Matching Engine integration")
 	ErrExecutionIDConflict              = errors.New("execution ID was already used for different details")
 	ErrExecutionHistoryInconsistent     = errors.New("order fill history is inconsistent")
 	ErrInvalidOrderExpiry               = errors.New("invalid order expiry")
@@ -50,11 +52,12 @@ var (
 
 type OrderStore interface {
 	CreateOrder(context.Context, *model.Order) error
+	CreateOrderWithWalletOperation(context.Context, *model.Order, *model.WalletOperation) error
 	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
 	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
 	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
 	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64) (bool, error)
-	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64) (bool, error)
+	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, *int64) (bool, error)
 	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus) (bool, error)
 	RecordFill(context.Context, uuid.UUID, uuid.UUID, *model.Fill, repository.FillOrderUpdater) (*model.Order, bool, error)
 	GetExpiredOrders(context.Context, time.Time, int) ([]model.Order, error)
@@ -135,6 +138,7 @@ func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderReque
 	}
 
 	order := &model.Order{
+		ID:                    uuid.New(),
 		UserID:                request.UserID,
 		IdempotencyKey:        request.IdempotencyKey,
 		RequestHash:           requestHash,
@@ -154,7 +158,23 @@ func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderReque
 		Version:               1,
 	}
 
-	if err := s.orders.CreateOrder(ctx, order); err != nil {
+	var createErr error
+	if request.Side == model.OrderSideBuy && request.Type == model.OrderTypeLimit {
+		reserveAmount := *request.LimitPricePaise * request.Quantity
+		operation := &model.WalletOperation{
+			OrderID:        order.ID,
+			UserID:         order.UserID,
+			Type:           model.WalletOperationReserve,
+			Status:         model.WalletOperationPending,
+			AmountPaise:    reserveAmount,
+			IdempotencyKey: "order:" + order.ID.String() + ":reserve",
+			AvailableAt:    now,
+		}
+		createErr = s.orders.CreateOrderWithWalletOperation(ctx, order, operation)
+	} else {
+		createErr = s.orders.CreateOrder(ctx, order)
+	}
+	if err := createErr; err != nil {
 		if errors.Is(err, repository.ErrDuplicateOrderIdempotencyKey) {
 			// A concurrent request may have inserted the same key after the first
 			// lookup. Read the winner and apply the same-request/conflict rule.
@@ -340,6 +360,12 @@ func (s *OrderService) TransitionOrder(
 	if to == model.OrderStatusPartiallyFilled || to == model.OrderStatusFilled {
 		return nil, ErrOrderTransitionRequiresExecution
 	}
+	if to == model.OrderStatusReserved && order.Side == model.OrderSideBuy && order.Type == model.OrderTypeLimit {
+		return nil, ErrWalletReservationRequired
+	}
+	if to == model.OrderStatusOpen && order.Side == model.OrderSideBuy && order.Type == model.OrderTypeLimit {
+		return nil, ErrLimitBuyActivationNotSupported
+	}
 	if to == model.OrderStatusExpired {
 		return nil, ErrInvalidOrderExpiry
 	}
@@ -439,6 +465,15 @@ func (s *OrderService) ModifyOrder(
 		return nil, fmt.Errorf("%w: LIMIT orders require a positive limit price", ErrInvalidOrderModification)
 	}
 
+	var reserveAmountPaise *int64
+	if order.Side == model.OrderSideBuy && order.Type == model.OrderTypeLimit {
+		price := *newLimitPricePaise
+		if newQuantity > int64(^uint64(0)>>1)/price {
+			return nil, fmt.Errorf("%w: order amount exceeds maximum supported value", ErrInvalidOrderModification)
+		}
+		amount := newQuantity * price
+		reserveAmountPaise = &amount
+	}
 	updated, err := s.orders.ModifyOrderIfVersion(
 		ctx,
 		userID,
@@ -446,6 +481,7 @@ func (s *OrderService) ModifyOrder(
 		expectedVersion,
 		newQuantity,
 		newLimitPricePaise,
+		reserveAmountPaise,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("modify order: %w", err)

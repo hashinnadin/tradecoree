@@ -1,0 +1,181 @@
+package repository_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
+	"gorm.io/gorm"
+)
+
+func TestWalletOperationPostgresClaimAndLateReservationCompensation(t *testing.T) {
+	db := openTradingTestDatabase(t)
+	orderRepo := repository.NewOrderRepository(db)
+	opRepo := repository.NewWalletOperationRepository(db)
+	ctx := context.Background()
+	userID := uuid.New()
+	orderIDs := []uuid.UUID{}
+	t.Cleanup(func() {
+		if len(orderIDs) == 0 {
+			return
+		}
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.WalletOperation{}).Error; err != nil {
+				return err
+			}
+			return tx.Where("id IN ?", orderIDs).Delete(&model.Order{}).Error
+		}); err != nil {
+			t.Errorf("clean up wallet operation fixtures: %v", err)
+		}
+	})
+
+	makeOrderAndOperation := func(key string, amount int64) (*model.Order, *model.WalletOperation) {
+		t.Helper()
+		order := &model.Order{
+			ID: uuid.New(), UserID: userID, IdempotencyKey: key, RequestHash: "wallet-operation-test-hash",
+			Symbol: "INFY", Side: model.OrderSideBuy, Type: model.OrderTypeLimit,
+			TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusPending,
+			Quantity: 2, LimitPricePaise: int64Ptr(amount / 2), Version: 1,
+		}
+		operation := &model.WalletOperation{
+			ID: uuid.New(), OrderID: order.ID, UserID: userID, Type: model.WalletOperationReserve,
+			Status: model.WalletOperationPending, AmountPaise: amount,
+			IdempotencyKey: "order:" + order.ID.String() + ":reserve", AvailableAt: time.Now().UTC(),
+		}
+		if err := orderRepo.CreateOrderWithWalletOperation(ctx, order, operation); err != nil {
+			t.Fatalf("create order and reservation intent: %v", err)
+		}
+		orderIDs = append(orderIDs, order.ID)
+		return order, operation
+	}
+
+	firstOrder, _ := makeOrderAndOperation("wallet-claim-"+uuid.NewString(), 1000)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	claimed := 0
+	var winner *model.WalletOperation
+	claimErrors := make(chan error, 12)
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			operation, err := opRepo.ClaimNext(ctx, 30*time.Second)
+			if err != nil {
+				claimErrors <- err
+				return
+			}
+			if operation != nil && operation.OrderID == firstOrder.ID {
+				mu.Lock()
+				claimed++
+				winner = operation
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	close(claimErrors)
+	for err := range claimErrors {
+		t.Fatalf("claim operation: %v", err)
+	}
+	if claimed != 1 {
+		t.Fatalf("concurrent claims for one operation = %d, want exactly one", claimed)
+	}
+	if err := opRepo.CompleteReservation(ctx, winner); err != nil {
+		t.Fatalf("complete normal reservation: %v", err)
+	}
+	var reserved model.Order
+	if err := db.First(&reserved, "id = ?", firstOrder.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if reserved.Status != model.OrderStatusReserved || reserved.ReservedCashPaise != 1000 || reserved.Version != 2 {
+		t.Fatalf("order after successful reservation = status %s, reserved %d, version %d", reserved.Status, reserved.ReservedCashPaise, reserved.Version)
+	}
+	firstClaim, err := opRepo.ClaimNext(ctx, 30*time.Second)
+	if err != nil || firstClaim != nil {
+		t.Fatalf("second claim of leased operation = %+v, %v; want no operation", firstClaim, err)
+	}
+
+	secondOrder, _ := makeOrderAndOperation("wallet-late-reserve-"+uuid.NewString(), 2000)
+	claimedOperation, err := opRepo.ClaimNext(ctx, 30*time.Second)
+	if err != nil || claimedOperation == nil || claimedOperation.OrderID != secondOrder.ID {
+		t.Fatalf("claim second operation = %+v, %v", claimedOperation, err)
+	}
+	updated, err := orderRepo.CancelOrderIfVersion(ctx, userID, secondOrder.ID, secondOrder.Version)
+	if err != nil || !updated {
+		t.Fatalf("cancel while Wallet RPC is in flight = updated %v, err %v", updated, err)
+	}
+	if err := opRepo.CompleteReservation(ctx, claimedOperation); err != nil {
+		t.Fatalf("complete late successful reservation: %v", err)
+	}
+	var cancelled model.Order
+	if err := db.First(&cancelled, "id = ?", secondOrder.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != model.OrderStatusCancelled || cancelled.ReservedCashPaise != 2000 {
+		t.Fatalf("order after late reservation = status %s, reserved %d", cancelled.Status, cancelled.ReservedCashPaise)
+	}
+	var release model.WalletOperation
+	if err := db.Where("order_id = ? AND operation_type = ?", secondOrder.ID, model.WalletOperationRelease).First(&release).Error; err != nil {
+		t.Fatalf("load compensating release: %v", err)
+	}
+	if release.Status != model.WalletOperationPending || release.AmountPaise != 2000 {
+		t.Fatalf("compensating release = %+v", release)
+	}
+	releaseClaim, err := opRepo.ClaimNext(ctx, 30*time.Second)
+	if err != nil || releaseClaim == nil || releaseClaim.Type != model.WalletOperationRelease {
+		t.Fatalf("claim compensating release = %+v, %v", releaseClaim, err)
+	}
+	if err := opRepo.CompleteRelease(ctx, releaseClaim); err != nil {
+		t.Fatalf("complete compensating release: %v", err)
+	}
+	if err := db.First(&cancelled, "id = ?", secondOrder.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != model.OrderStatusCancelled || cancelled.ReservedCashPaise != 0 {
+		t.Fatalf("order after release = status %s, reserved %d", cancelled.Status, cancelled.ReservedCashPaise)
+	}
+
+	expiredAt := time.Now().UTC().Add(-time.Minute)
+	expiredOrder := &model.Order{
+		ID: uuid.New(), UserID: userID, IdempotencyKey: "wallet-late-expiry-" + uuid.NewString(),
+		RequestHash: "wallet-operation-test-hash", Symbol: "INFY", Side: model.OrderSideBuy,
+		Type: model.OrderTypeLimit, TimeInForce: model.TimeInForceGTD, ExpireAt: &expiredAt,
+		Status: model.OrderStatusPending, Quantity: 2, LimitPricePaise: int64Ptr(1000), Version: 1,
+	}
+	expiredOperation := &model.WalletOperation{
+		ID: uuid.New(), OrderID: expiredOrder.ID, UserID: userID, Type: model.WalletOperationReserve,
+		Status: model.WalletOperationPending, AmountPaise: 2000,
+		IdempotencyKey: "order:" + expiredOrder.ID.String() + ":reserve", AvailableAt: time.Now().UTC(),
+	}
+	if err := orderRepo.CreateOrderWithWalletOperation(ctx, expiredOrder, expiredOperation); err != nil {
+		t.Fatalf("create expiring order and reservation: %v", err)
+	}
+	orderIDs = append(orderIDs, expiredOrder.ID)
+	expiredClaim, err := opRepo.ClaimNext(ctx, 30*time.Second)
+	if err != nil || expiredClaim == nil || expiredClaim.OrderID != expiredOrder.ID {
+		t.Fatalf("claim expiring reservation = %+v, %v", expiredClaim, err)
+	}
+	updated, err = orderRepo.ExpireOrderIfVersion(ctx, expiredOrder.ID, expiredOrder.Version, model.OrderStatusPending, time.Now())
+	if err != nil || !updated {
+		t.Fatalf("expire while Wallet RPC is in flight = updated %v, err %v", updated, err)
+	}
+	if err := opRepo.CompleteReservation(ctx, expiredClaim); err != nil {
+		t.Fatalf("complete reservation after order expiry: %v", err)
+	}
+	if err := db.First(&cancelled, "id = ?", expiredOrder.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != model.OrderStatusExpired || cancelled.ReservedCashPaise != 2000 {
+		t.Fatalf("order after late reservation/expiry = status %s, reserved %d", cancelled.Status, cancelled.ReservedCashPaise)
+	}
+	if err := db.Where("order_id = ? AND operation_type = ? AND status = ?", expiredOrder.ID,
+		model.WalletOperationRelease, model.WalletOperationPending).First(&release).Error; err != nil {
+		t.Fatalf("load expiry compensation: %v", err)
+	}
+}
+
+func int64Ptr(value int64) *int64 { return &value }

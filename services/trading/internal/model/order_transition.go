@@ -18,6 +18,7 @@ var allowedOrderStatusTransitions = map[OrderStatus]map[OrderStatus]struct{}{
 		OrderStatusOpen:      {},
 		OrderStatusCancelled: {},
 		OrderStatusRejected:  {},
+		OrderStatusExpired:   {},
 	},
 	OrderStatusOpen: {
 		OrderStatusPartiallyFilled: {},

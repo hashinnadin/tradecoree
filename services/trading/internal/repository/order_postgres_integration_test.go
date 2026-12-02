@@ -42,6 +42,9 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 			return
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("order_id IN ?", createdOrderIDs).Delete(&model.WalletOperation{}).Error; err != nil {
+				return err
+			}
 			if err := tx.Where("order_id IN ?", createdOrderIDs).Delete(&model.Fill{}).Error; err != nil {
 				return err
 			}
@@ -116,6 +119,13 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	}
 	if modified.UpdatedAt.IsZero() {
 		t.Fatalf("modify order did not persist updated_at: %+v", modified)
+	}
+	var queuedReservation model.WalletOperation
+	if err := db.Where("order_id = ? AND operation_type = ?", created.ID, model.WalletOperationReserve).First(&queuedReservation).Error; err != nil {
+		t.Fatalf("load modified reservation intent: %v", err)
+	}
+	if queuedReservation.AmountPaise != 15000 || queuedReservation.Status != model.WalletOperationPending {
+		t.Fatalf("modified reservation intent = amount %d status %s", queuedReservation.AmountPaise, queuedReservation.Status)
 	}
 	cancelled, err := orders.CancelOrder(ctx, userID, created.ID)
 	if err != nil || cancelled.Status != model.OrderStatusCancelled || cancelled.Version != 3 {

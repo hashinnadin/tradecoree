@@ -20,9 +20,20 @@ func TestLoadGRPCServerTLSRequiresClientCertificate(t *testing.T) {
 	t.Setenv("WALLET_TLS_SERVER_KEY_FILE", "")
 	t.Setenv("WALLET_TLS_CLIENT_CA_FILE", "")
 	t.Setenv("WALLET_TLS_CLIENT_DNS_NAME", "")
+	t.Setenv("WALLET_TLS_CLIENT_DNS_NAMES", "")
 
 	if _, err := LoadGRPCServerTLS(); err == nil {
 		t.Fatal("expected missing TLS configuration to fail")
+	}
+}
+
+func TestLoadGRPCClientIdentitiesSupportsTradingIdentity(t *testing.T) {
+	t.Setenv("WALLET_TLS_GATEWAY_CLIENT_DNS_NAME", "api-gateway")
+	t.Setenv("WALLET_TLS_TRADING_CLIENT_DNS_NAME", "trading-service")
+	t.Setenv("WALLET_TLS_CLIENT_DNS_NAMES", "api-gateway,trading-service")
+	gateway, trading, err := LoadGRPCClientIdentities()
+	if err != nil || gateway != "api-gateway" || trading != "trading-service" {
+		t.Fatalf("client identities = %q, %q, %v", gateway, trading, err)
 	}
 }
 
@@ -31,11 +42,13 @@ func TestLoadGRPCServerTLSRequiresExpectedClientIdentity(t *testing.T) {
 	caCert, caKey := createTestCA(t, dir)
 	serverCert := createTestCertificate(t, dir, "wallet", "wallet", caCert, caKey)
 	clientCert := createTestCertificate(t, dir, "gateway", "api-gateway", caCert, caKey)
+	tradingCert := createTestCertificate(t, dir, "trading", "trading-service", caCert, caKey)
 
 	t.Setenv("WALLET_TLS_SERVER_CERT_FILE", filepath.Join(dir, "wallet.crt"))
 	t.Setenv("WALLET_TLS_SERVER_KEY_FILE", filepath.Join(dir, "wallet.key"))
 	t.Setenv("WALLET_TLS_CLIENT_CA_FILE", filepath.Join(dir, "ca.crt"))
-	t.Setenv("WALLET_TLS_CLIENT_DNS_NAME", "api-gateway")
+	t.Setenv("WALLET_TLS_CLIENT_DNS_NAME", "")
+	t.Setenv("WALLET_TLS_CLIENT_DNS_NAMES", "api-gateway, trading-service")
 
 	config, err := LoadGRPCServerTLS()
 	if err != nil {
@@ -48,6 +61,11 @@ func TestLoadGRPCServerTLSRequiresExpectedClientIdentity(t *testing.T) {
 		PeerCertificates: []*x509.Certificate{clientCert},
 	}); err != nil {
 		t.Fatalf("expected gateway certificate to be accepted: %v", err)
+	}
+	if err := config.VerifyConnection(tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{tradingCert},
+	}); err != nil {
+		t.Fatalf("expected Trading certificate to be accepted: %v", err)
 	}
 	if err := config.VerifyConnection(tls.ConnectionState{
 		PeerCertificates: []*x509.Certificate{serverCert},

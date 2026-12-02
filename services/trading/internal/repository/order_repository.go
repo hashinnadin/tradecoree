@@ -25,6 +25,11 @@ const orderIdempotencyConstraint = "uq_orders_user_idempotency"
 
 const MaxRecoveryBatchSize = 500
 
+const (
+	WalletReserveIdempotencyPrefix = "order:"
+	WalletReleaseIdempotencySuffix = ":release"
+)
+
 var recoveryOrderStatuses = []model.OrderStatus{
 	model.OrderStatusPending,
 	model.OrderStatusReserved,
@@ -54,6 +59,34 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, order *model.Order) e
 	}
 
 	return nil
+}
+
+// CreateOrderWithWalletOperation commits the order and its reservation intent
+// together so a crash cannot leave an order without a durable Wallet request.
+func (r *OrderRepository) CreateOrderWithWalletOperation(
+	ctx context.Context,
+	order *model.Order,
+	operation *model.WalletOperation,
+) error {
+	if order == nil || operation == nil {
+		return errors.New("order and wallet operation are required")
+	}
+	if operation.OrderID != order.ID || operation.UserID != order.UserID ||
+		operation.Type != model.WalletOperationReserve || operation.AmountPaise <= 0 {
+		return errors.New("wallet reservation does not match order")
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(order).Error; err != nil {
+			if isDuplicateOrderIdempotencyError(err) {
+				return fmt.Errorf("create order: %w", ErrDuplicateOrderIdempotencyKey)
+			}
+			return fmt.Errorf("create order: %w", err)
+		}
+		if err := tx.Create(operation).Error; err != nil {
+			return fmt.Errorf("create wallet reservation intent: %w", err)
+		}
+		return nil
+	})
 }
 
 // GetOrderByID retrieves an order by its ID.
@@ -376,8 +409,7 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 }
 
 // GetExpiredOrders returns one bounded batch of orders eligible for expiry.
-// RESERVED orders are intentionally excluded until wallet reservations can be
-// released safely. DAY and GTD have an expiry timestamp; GTC never does.
+// DAY and GTD orders have an expiry timestamp; GTC never does.
 func (r *OrderRepository) GetExpiredOrders(
 	ctx context.Context,
 	_ time.Time,
@@ -390,7 +422,7 @@ func (r *OrderRepository) GetExpiredOrders(
 	err := r.db.WithContext(ctx).
 		Where("time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= clock_timestamp() AND status IN ?",
 			[]model.TimeInForce{model.TimeInForceDay, model.TimeInForceGTD},
-			[]model.OrderStatus{model.OrderStatusPending, model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
+			[]model.OrderStatus{model.OrderStatusPending, model.OrderStatusReserved, model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
 		).
 		Order("expire_at ASC").
 		Order("id ASC").
@@ -414,24 +446,57 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 	if err := model.ValidateOrderStatusTransition(from, model.OrderStatusExpired); err != nil {
 		return false, err
 	}
-	result := r.db.WithContext(ctx).
-		Model(&model.Order{}).
-		Where("id = ? AND version = ? AND status = ? AND time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= clock_timestamp()",
-			orderID,
-			expectedVersion,
-			from,
-			[]model.TimeInForce{model.TimeInForceDay, model.TimeInForceGTD},
-		).
-		Updates(map[string]interface{}{
-			"status":     model.OrderStatusExpired,
-			"closed_at":  gorm.Expr("clock_timestamp()"),
-			"updated_at": gorm.Expr("clock_timestamp()"),
-			"version":    gorm.Expr("version + 1"),
-		})
-	if result.Error != nil {
-		return false, fmt.Errorf("expire order conditionally: %w", result.Error)
+	updated := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order model.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", orderID).First(&order).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if order.Version != expectedVersion || order.Status != from ||
+			(order.TimeInForce != model.TimeInForceDay && order.TimeInForce != model.TimeInForceGTD) ||
+			order.ExpireAt == nil {
+			return nil
+		}
+		var expired bool
+		if err := tx.Raw("SELECT ? <= clock_timestamp()", *order.ExpireAt).Scan(&expired).Error; err != nil {
+			return fmt.Errorf("check order expiry: %w", err)
+		}
+		if !expired {
+			return nil
+		}
+		if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
+			return err
+		}
+		result := tx.Model(&model.Order{}).
+			Where("id = ? AND version = ? AND status = ?", order.ID, expectedVersion, from).
+			Updates(map[string]interface{}{
+				"status":     model.OrderStatusExpired,
+				"closed_at":  gorm.Expr("clock_timestamp()"),
+				"updated_at": gorm.Expr("clock_timestamp()"),
+				"version":    gorm.Expr("version + 1"),
+			})
+		if result.Error != nil {
+			return fmt.Errorf("expire order conditionally: %w", result.Error)
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+		if order.ReservedCashPaise > 0 {
+			if err := enqueueReleaseOperation(tx, &order, "expiry"); err != nil {
+				return err
+			}
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("expire order transaction: %w", err)
 	}
-	return result.RowsAffected == 1, nil
+	return updated, nil
 }
 
 // CancelOrderIfVersion atomically cancels an eligible order if its owner,
@@ -444,26 +509,48 @@ func (r *OrderRepository) CancelOrderIfVersion(
 	orderID uuid.UUID,
 	expectedVersion int64,
 ) (bool, error) {
-	eligibleStatuses := model.OrderStatusesThatCanTransitionTo(model.OrderStatusCancelled)
-	result := r.db.WithContext(ctx).
-		Model(&model.Order{}).
-		Where(
-			"id = ? AND user_id = ? AND version = ? AND status IN ?",
-			orderID,
-			userID,
-			expectedVersion,
-			eligibleStatuses,
-		).
-		Updates(map[string]interface{}{
-			"status":     model.OrderStatusCancelled,
-			"closed_at":  gorm.Expr("clock_timestamp()"),
-			"updated_at": gorm.Expr("clock_timestamp()"),
-			"version":    gorm.Expr("version + 1"),
-		})
-	if result.Error != nil {
-		return false, fmt.Errorf("cancel order conditionally: %w", result.Error)
+	updated := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order model.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND user_id = ?", orderID, userID).First(&order).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if order.Version != expectedVersion || model.ValidateOrderStatusTransition(order.Status, model.OrderStatusCancelled) != nil {
+			return nil
+		}
+		if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
+			return err
+		}
+		result := tx.Model(&model.Order{}).
+			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, order.Status).
+			Updates(map[string]interface{}{
+				"status":     model.OrderStatusCancelled,
+				"closed_at":  gorm.Expr("clock_timestamp()"),
+				"updated_at": gorm.Expr("clock_timestamp()"),
+				"version":    gorm.Expr("version + 1"),
+			})
+		if result.Error != nil {
+			return fmt.Errorf("cancel order conditionally: %w", result.Error)
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+		if order.ReservedCashPaise > 0 {
+			if err := enqueueReleaseOperation(tx, &order, "cancel"); err != nil {
+				return err
+			}
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("cancel order transaction: %w", err)
 	}
-	return result.RowsAffected == 1, nil
+	return updated, nil
 }
 
 // TransitionOrderIfVersion atomically changes an order status only when its
@@ -482,53 +569,65 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 		return false, err
 	}
 
-	updates := map[string]interface{}{
-		"status":     to,
-		"updated_at": gorm.Expr("clock_timestamp()"),
-		"version":    gorm.Expr("version + 1"),
-	}
-	if model.IsTerminalOrderStatus(to) {
-		updates["closed_at"] = gorm.Expr("clock_timestamp()")
-	}
-	if to == model.OrderStatusOpen {
-		updates["accepted_at"] = gorm.Expr("clock_timestamp()")
-	}
-	query := r.db.WithContext(ctx).
-		Model(&model.Order{}).
-		Where(
-			"id = ? AND user_id = ? AND version = ? AND status = ?",
-			orderID,
-			userID,
-			expectedVersion,
-			from,
-		)
-	if to == model.OrderStatusOpen {
-		query = query.Where("expire_at IS NULL OR expire_at > clock_timestamp()")
-	}
-	if to == model.OrderStatusReserved {
-		query = query.Where("expire_at IS NULL OR expire_at > clock_timestamp()")
-	}
-	result := query.Updates(updates)
-	if result.Error != nil {
-		return false, fmt.Errorf("transition order status: %w", result.Error)
-	}
-	if result.RowsAffected == 0 && (to == model.OrderStatusReserved || to == model.OrderStatusOpen) {
-		var expired bool
-		if err := r.db.WithContext(ctx).Raw(
-			`SELECT EXISTS (
-				SELECT 1 FROM orders
-				WHERE id = ? AND user_id = ? AND version = ? AND status = ?
-				  AND expire_at IS NOT NULL AND expire_at <= clock_timestamp()
-			)`,
-			orderID, userID, expectedVersion, from,
-		).Scan(&expired).Error; err != nil {
-			return false, fmt.Errorf("check order expiry after transition conflict: %w", err)
+	var updated bool
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order model.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND user_id = ?", orderID, userID).First(&order).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
 		}
-		if expired {
-			return false, ErrOrderExpired
+		if order.Version != expectedVersion || order.Status != from {
+			return nil
 		}
+		if to == model.OrderStatusReserved || to == model.OrderStatusOpen {
+			var stillValid bool
+			if err := tx.Raw("SELECT expire_at IS NULL OR expire_at > clock_timestamp() FROM orders WHERE id = ?", orderID).Scan(&stillValid).Error; err != nil {
+				return err
+			}
+			if !stillValid {
+				return ErrOrderExpired
+			}
+		}
+		if model.IsTerminalOrderStatus(to) {
+			if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
+				return err
+			}
+		}
+		updates := map[string]interface{}{
+			"status":     to,
+			"updated_at": gorm.Expr("clock_timestamp()"),
+			"version":    gorm.Expr("version + 1"),
+		}
+		if model.IsTerminalOrderStatus(to) {
+			updates["closed_at"] = gorm.Expr("clock_timestamp()")
+		}
+		if to == model.OrderStatusOpen {
+			updates["accepted_at"] = gorm.Expr("clock_timestamp()")
+		}
+		result := tx.Model(&model.Order{}).
+			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, from).
+			Updates(updates)
+		if result.Error != nil {
+			return fmt.Errorf("transition order status: %w", result.Error)
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+		if model.IsTerminalOrderStatus(to) && order.ReservedCashPaise > 0 {
+			if err := enqueueReleaseOperation(tx, &order, string(to)); err != nil {
+				return err
+			}
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("transition order transaction: %w", err)
 	}
-	return result.RowsAffected == 1, nil
+	return updated, nil
 }
 
 // ModifyOrderIfVersion updates only quantity and limit price while the order
@@ -542,26 +641,104 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 	expectedVersion int64,
 	quantity int64,
 	limitPricePaise *int64,
+	reserveAmountPaise *int64,
 ) (bool, error) {
-	result := r.db.WithContext(ctx).
-		Model(&model.Order{}).
-		Where(
-			"id = ? AND user_id = ? AND version = ? AND status = ?",
-			orderID,
-			userID,
-			expectedVersion,
-			model.OrderStatusPending,
-		).
-		Updates(map[string]interface{}{
-			"quantity":          quantity,
-			"limit_price_paise": limitPricePaise,
-			"updated_at":        gorm.Expr("clock_timestamp()"),
-			"version":           gorm.Expr("version + 1"),
-		})
-	if result.Error != nil {
-		return false, fmt.Errorf("modify order conditionally: %w", result.Error)
+	updated := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order model.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND user_id = ?", orderID, userID).First(&order).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if order.Version != expectedVersion || order.Status != model.OrderStatusPending {
+			return nil
+		}
+		if order.Side == model.OrderSideBuy && order.Type == model.OrderTypeLimit {
+			var operation model.WalletOperation
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("order_id = ? AND operation_type = ?", orderID, model.WalletOperationReserve).
+				First(&operation).Error
+			if err == nil {
+				if operation.Status != model.WalletOperationPending || operation.Attempts != 0 || reserveAmountPaise == nil {
+					return nil
+				}
+				if err := tx.Model(&model.WalletOperation{}).Where("id = ?", operation.ID).
+					Updates(map[string]interface{}{"amount_paise": *reserveAmountPaise, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
+					return fmt.Errorf("update queued Wallet reservation amount: %w", err)
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
+		result := tx.Model(&model.Order{}).
+			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, model.OrderStatusPending).
+			Updates(map[string]interface{}{
+				"quantity":          quantity,
+				"limit_price_paise": limitPricePaise,
+				"updated_at":        gorm.Expr("clock_timestamp()"),
+				"version":           gorm.Expr("version + 1"),
+			})
+		if result.Error != nil {
+			return fmt.Errorf("modify order conditionally: %w", result.Error)
+		}
+		updated = result.RowsAffected == 1
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("modify order transaction: %w", err)
 	}
-	return result.RowsAffected == 1, nil
+	return updated, nil
+}
+
+func cancelUnclaimedReservation(tx *gorm.DB, orderID uuid.UUID) error {
+	var operation model.WalletOperation
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("order_id = ? AND operation_type = ?", orderID, model.WalletOperationReserve).
+		First(&operation).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load reservation operation: %w", err)
+	}
+	// A never-claimed operation is known not to have reached Wallet. Once
+	// claimed, leave it retryable: its previous remote result may be unknown.
+	if operation.Status == model.WalletOperationPending && operation.Attempts == 0 {
+		if err := tx.Model(&model.WalletOperation{}).
+			Where("id = ? AND status = ? AND attempts = 0", operation.ID, model.WalletOperationPending).
+			Updates(map[string]interface{}{
+				"status":     model.WalletOperationCancelled,
+				"updated_at": gorm.Expr("clock_timestamp()"),
+			}).Error; err != nil {
+			return fmt.Errorf("cancel unclaimed Wallet reservation: %w", err)
+		}
+	}
+	return nil
+}
+
+func enqueueReleaseOperation(tx *gorm.DB, order *model.Order, _ string) error {
+	if order == nil || order.ReservedCashPaise <= 0 {
+		return nil
+	}
+	operation := model.WalletOperation{
+		OrderID:        order.ID,
+		UserID:         order.UserID,
+		Type:           model.WalletOperationRelease,
+		Status:         model.WalletOperationPending,
+		AmountPaise:    order.ReservedCashPaise,
+		IdempotencyKey: WalletReserveIdempotencyPrefix + order.ID.String() + WalletReleaseIdempotencySuffix,
+		AvailableAt:    time.Now().UTC(),
+	}
+	if err := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "order_id"}, {Name: "operation_type"}},
+		DoNothing: true,
+	}).Create(&operation).Error; err != nil {
+		return fmt.Errorf("enqueue Wallet release operation: %w", err)
+	}
+	return nil
 }
 
 type FillOrderUpdater func(order *model.Order, priorFills []model.Fill, databaseNow time.Time) error

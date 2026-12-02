@@ -60,13 +60,20 @@ func main() {
 	if err != nil {
 		log.Fatalf("Wallet gRPC TLS configuration failed: %v", err)
 	}
+	gatewayDNSName, tradingDNSName, err := config.LoadGRPCClientIdentities()
+	if err != nil {
+		log.Fatalf("Wallet gRPC client authorization configuration failed: %v", err)
+	}
 
 	listener, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		log.Fatalf("Failed to listen on port %s: %v", port, err)
 	}
 
-	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConfig)))
+	grpcServer := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(tlsConfig)),
+		grpc.UnaryInterceptor(handler.InternalCallerAuthorizationUnaryInterceptor(gatewayDNSName, tradingDNSName)),
+	)
 
 	walletv1.RegisterWalletServiceServer(grpcServer, walletHandler)
 

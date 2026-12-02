@@ -30,6 +30,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("Trading gRPC TLS configuration failed: %v", err)
 	}
+	walletConfig, err := config.LoadWalletGRPCConfig()
+	if err != nil {
+		log.Fatalf("Trading Wallet gRPC client configuration failed: %v", err)
+	}
 
 	log.Println("Starting TradeCore Trading Service...")
 	db, err := config.ConnectDatabase()
@@ -57,9 +61,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	orderRepo := repository.NewOrderRepository(db)
+	walletOperationRepo := repository.NewWalletOperationRepository(db)
 	recoveryService := service.NewRecoveryService(orderRepo, service.DefaultRecoveryBatchSize)
 	orderService := service.NewOrderService(orderRepo)
 	worker := service.NewOrderExpiryWorker(orderService, interval, 100)
+	walletConn, walletClient, err := service.DialWalletGRPC(walletConfig)
+	if err != nil {
+		log.Fatalf("Trading Wallet gRPC client initialization failed: %v", err)
+	}
+	defer walletConn.Close()
+	walletWorker := service.NewWalletOperationWorker(walletOperationRepo, walletClient, walletConfig)
 	port := os.Getenv("TRADING_GRPC_PORT")
 	if port == "" {
 		port = "50053"
@@ -68,9 +79,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Trading gRPC listener failed on port %s: %v", port, err)
 	}
-	if _, err := runRecoveryBeforeExpiry(ctx, recoveryService, worker, logRecoverySummary); err != nil {
+	if _, err := runRecoveryBeforeWorkers(ctx, recoveryService, worker, walletWorker, logRecoverySummary); err != nil {
 		_ = listener.Close()
-		log.Fatalf("Trading startup recovery failed; expiry worker was not started: %v", err)
+		log.Fatalf("Trading startup recovery/worker initialization failed: %v", err)
 	}
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(grpcTLSConfig)),
@@ -81,6 +92,7 @@ func main() {
 	go func() { serveErr <- grpcServer.Serve(listener) }()
 	log.Printf("Trading gRPC server listening on port %s", port)
 	log.Printf("Trading order expiry worker started with interval %s", interval)
+	log.Println("Trading Wallet reservation worker started")
 
 	select {
 	case <-ctx.Done():

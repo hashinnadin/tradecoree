@@ -19,6 +19,7 @@ type fakeOrderStore struct {
 	mu                      sync.Mutex
 	orders                  map[string]*model.Order
 	fills                   map[string]*model.Fill
+	walletOperations        map[uuid.UUID]*model.WalletOperation
 	createErr               error
 	lookupErr               error
 	getOrderErr             error
@@ -48,8 +49,9 @@ type fakeOrderStore struct {
 
 func newFakeOrderStore() *fakeOrderStore {
 	return &fakeOrderStore{
-		orders: make(map[string]*model.Order),
-		fills:  make(map[string]*model.Fill),
+		orders:           make(map[string]*model.Order),
+		fills:            make(map[string]*model.Fill),
+		walletOperations: make(map[uuid.UUID]*model.WalletOperation),
 	}
 }
 
@@ -68,6 +70,26 @@ func (f *fakeOrderStore) CreateOrder(_ context.Context, order *model.Order) erro
 	}
 	copy := *order
 	f.orders[key] = &copy
+	return nil
+}
+
+func (f *fakeOrderStore) CreateOrderWithWalletOperation(_ context.Context, order *model.Order, operation *model.WalletOperation) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return f.createErr
+	}
+	key := fakeStoreKey(order.UserID, order.IdempotencyKey)
+	if _, exists := f.orders[key]; exists {
+		return repository.ErrDuplicateOrderIdempotencyKey
+	}
+	if order.ID == uuid.Nil {
+		order.ID = uuid.New()
+	}
+	orderCopy := *order
+	f.orders[key] = &orderCopy
+	operationCopy := *operation
+	f.walletOperations[order.ID] = &operationCopy
 	return nil
 }
 
@@ -179,6 +201,7 @@ func (f *fakeOrderStore) ModifyOrderIfVersion(
 	expectedVersion int64,
 	quantity int64,
 	limitPricePaise *int64,
+	_ *int64,
 ) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -468,6 +491,31 @@ func TestCreateOrderCreatesPendingWithDefaults(t *testing.T) {
 	}
 	if order.ID == uuid.Nil || order.RequestHash == "" || order.AverageFillPricePaise != nil || order.RejectCode != nil {
 		t.Fatalf("unexpected initial order values: %+v", order)
+	}
+}
+
+func TestLimitBuyQueuesReservationAndReturnsPending(t *testing.T) {
+	store := newFakeOrderStore()
+	price := int64(12345)
+	request := validCreateOrderRequest()
+	request.Type = model.OrderTypeLimit
+	request.LimitPricePaise = &price
+	request.Quantity = 3
+
+	order, err := NewOrderService(store).CreateOrder(context.Background(), request)
+	if err != nil {
+		t.Fatalf("CreateOrder() error = %v", err)
+	}
+	if order.Status != model.OrderStatusPending || order.ReservedCashPaise != 0 {
+		t.Fatalf("initial response = status %s reserved cash %d; want PENDING and 0", order.Status, order.ReservedCashPaise)
+	}
+	operation := store.walletOperations[order.ID]
+	if operation == nil {
+		t.Fatal("LIMIT BUY did not create a durable reservation operation")
+	}
+	if operation.AmountPaise != price*request.Quantity || operation.Status != model.WalletOperationPending ||
+		operation.Type != model.WalletOperationReserve || operation.IdempotencyKey == "" {
+		t.Fatalf("reservation operation = %+v", operation)
 	}
 }
 
@@ -1248,6 +1296,26 @@ func TestTransitionOrderRequiresExecutionForFillStates(t *testing.T) {
 				t.Fatalf("rejected fill transition changed the order: %+v", current)
 			}
 		})
+	}
+}
+
+func TestLimitBuyCannotOpenBeforeMatchingIntegration(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{
+		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "limit-buy-not-opened",
+		Side: model.OrderSideBuy, Type: model.OrderTypeLimit,
+		Status: model.OrderStatusReserved, Version: 2,
+	}
+	seedFakeOrder(store, order)
+	if _, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusOpen); !errors.Is(err, ErrLimitBuyActivationNotSupported) {
+		t.Fatalf("TransitionOrder() error = %v, want matching integration restriction", err)
+	}
+	current, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != model.OrderStatusReserved || current.Version != order.Version {
+		t.Fatalf("rejected activation changed order: %+v", current)
 	}
 }
 

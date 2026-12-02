@@ -24,11 +24,16 @@ type fakeExpiryStarter struct {
 	started bool
 	result  bool
 	steps   *[]string
+	name    string
 }
 
 func (f *fakeExpiryStarter) Start(context.Context) bool {
 	f.started = true
-	*f.steps = append(*f.steps, "expiry")
+	name := f.name
+	if name == "" {
+		name = "expiry"
+	}
+	*f.steps = append(*f.steps, name)
 	return f.result
 }
 
@@ -73,5 +78,34 @@ func TestRunRecoveryRejectsDuplicateExpiryWorker(t *testing.T) {
 	_, err := runRecoveryBeforeExpiry(context.Background(), recovery, expiry, nil)
 	if !errors.Is(err, errExpiryWorkerAlreadyStarted) {
 		t.Fatalf("startup error = %v, want duplicate-worker error", err)
+	}
+}
+
+func TestRunRecoveryBeforeWorkersStartsExpiryThenWallet(t *testing.T) {
+	steps := make([]string, 0, 3)
+	recovery := &fakeStartupRecovery{steps: &steps}
+	expiry := &fakeExpiryStarter{result: true, steps: &steps}
+	wallet := &fakeExpiryStarter{result: true, steps: &steps, name: "wallet"}
+	if _, err := runRecoveryBeforeWorkers(context.Background(), recovery, expiry, wallet, nil); err != nil {
+		t.Fatalf("runRecoveryBeforeWorkers() error = %v", err)
+	}
+	want := []string{"recovery", "expiry", "wallet"}
+	for i := range want {
+		if steps[i] != want[i] {
+			t.Fatalf("startup steps = %v, want %v", steps, want)
+		}
+	}
+}
+
+func TestRunRecoveryFailurePreventsBothWorkers(t *testing.T) {
+	steps := make([]string, 0, 3)
+	recovery := &fakeStartupRecovery{steps: &steps, err: errors.New("recovery unavailable")}
+	expiry := &fakeExpiryStarter{result: true, steps: &steps}
+	wallet := &fakeExpiryStarter{result: true, steps: &steps, name: "wallet"}
+	if _, err := runRecoveryBeforeWorkers(context.Background(), recovery, expiry, wallet, nil); err == nil {
+		t.Fatal("expected recovery failure")
+	}
+	if expiry.started || wallet.started || len(steps) != 1 || steps[0] != "recovery" {
+		t.Fatalf("workers started after failed recovery; steps=%v", steps)
 	}
 }
