@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package portfolio.v1;
+
+option go_package = "github.com/hashinnadin/TradeCore/services/portfolio/gen/portfolio/v1;portfoliov1";
+
+// Portfolio RPCs will be added in a later implementation stage.
