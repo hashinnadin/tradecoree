@@ -19,6 +19,7 @@ import (
 	authhandler "github.com/hashinnadin/TradeCore/services/api-gateway/internal/handler"
 	"github.com/hashinnadin/TradeCore/services/api-gateway/internal/middleware"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
+	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )
@@ -159,5 +160,63 @@ func TestOrderRoutesUseVerifiedJWTIdentity(t *testing.T) {
 	router.ServeHTTP(response, request)
 	if response.Code != http.StatusOK || tradingClient.userID != userID.String() {
 		t.Fatalf("authenticated order request status=%d propagated user=%q want=%s response=%s", response.Code, tradingClient.userID, userID, response.Body.String())
+	}
+}
+
+type routeWalletClient struct {
+	walletv1.WalletServiceClient
+}
+
+func (routeWalletClient) GetBalance(context.Context, *walletv1.GetBalanceRequest, ...grpc.CallOption) (*walletv1.GetBalanceResponse, error) {
+	return &walletv1.GetBalanceResponse{WalletId: "wallet-id", Currency: "INR", AvailableBalance: "100.00", ReservedBalance: "0.00"}, nil
+}
+
+func (routeWalletClient) AddFunds(context.Context, *walletv1.AddFundsRequest, ...grpc.CallOption) (*walletv1.AddFundsResponse, error) {
+	return &walletv1.AddFundsResponse{TransactionId: "deposit-id", AvailableBalance: "110.00"}, nil
+}
+
+func (routeWalletClient) WithdrawFunds(context.Context, *walletv1.WithdrawFundsRequest, ...grpc.CallOption) (*walletv1.WithdrawFundsResponse, error) {
+	return &walletv1.WithdrawFundsResponse{TransactionId: "withdraw-id", AvailableBalance: "90.00"}, nil
+}
+
+func TestWalletRoutesRemovePublicReservationAndPreserveBalanceDepositWithdraw(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	wallet := authhandler.NewWalletHandler(routeWalletClient{})
+	SetupRoutes(router, nil, wallet, authhandler.NewTradingHandler(nil, 0), func(c *gin.Context) {
+		c.Set("user_id", uuid.NewString())
+		c.Next()
+	})
+
+	for _, path := range []string{"/api/v1/wallet/reserve", "/api/v1/wallet/release"} {
+		t.Run("removed "+path, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"order_id":"id","amount":"1.00","idempotency_key":"key"}`))
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusNotFound {
+				t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusNotFound, response.Body.String())
+			}
+		})
+	}
+
+	tests := []struct {
+		name, method, path, body string
+	}{
+		{name: "balance", method: http.MethodGet, path: "/api/v1/wallet/balance"},
+		{name: "deposit", method: http.MethodPost, path: "/api/v1/wallet/deposit", body: `{"amount":"10.00","idempotency_key":"deposit-key"}`},
+		{name: "withdrawal", method: http.MethodPost, path: "/api/v1/wallet/withdraw", body: `{"amount":"10.00","idempotency_key":"withdraw-key"}`},
+	}
+	for _, tt := range tests {
+		t.Run("preserved "+tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			if tt.body != "" {
+				request.Header.Set("Content-Type", "application/json")
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusOK, response.Body.String())
+			}
+		})
 	}
 }

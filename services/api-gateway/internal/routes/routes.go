@@ -43,8 +43,6 @@ func SetupRoutes(r *gin.Engine, authHandler *authhandler.AuthHandler, walletHand
 	protected.POST("/wallet/deposit", walletHandler.AddFunds)
 	protected.POST("/wallet/withdraw", walletHandler.WithdrawFunds)
 	protected.GET("/wallet/transactions", walletHandler.GetTransactionHistory)
-	protected.POST("/wallet/reserve", walletHandler.ReserveFunds)
-	protected.POST("/wallet/release", walletHandler.ReleaseFunds)
 
 	// Order routes are protected by the same JWT middleware as wallet routes.
 	orders := r.Group("/api/orders")
