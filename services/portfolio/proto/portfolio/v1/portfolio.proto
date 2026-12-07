@@ -4,4 +4,64 @@ package portfolio.v1;
 
 option go_package = "github.com/hashinnadin/TradeCore/services/portfolio/gen/portfolio/v1;portfoliov1";
 
-// Portfolio RPCs will be added in a later implementation stage.
+service PortfolioService {
+  rpc ReserveShares(ReserveSharesRequest) returns (ShareReservationResponse);
+  rpc ReleaseShares(ReleaseSharesRequest) returns (ShareReservationResponse);
+  rpc GetHolding(GetHoldingRequest) returns (Holding);
+  rpc GetHoldings(GetHoldingsRequest) returns (GetHoldingsResponse);
+}
+
+enum ShareReservationStatus {
+  SHARE_RESERVATION_STATUS_UNSPECIFIED = 0;
+  SHARE_RESERVATION_STATUS_ACTIVE = 1;
+  SHARE_RESERVATION_STATUS_RELEASED = 2;
+}
+
+message ReserveSharesRequest {
+  string order_id = 1;
+  string symbol = 2;
+  int64 quantity = 3;
+  string idempotency_key = 4;
+}
+
+message ReleaseSharesRequest {
+  string order_id = 1;
+  string idempotency_key = 2;
+}
+
+message ShareReservationResponse {
+  string order_id = 1;
+  string symbol = 2;
+  int64 initial_quantity = 3;
+  int64 consumed_quantity = 4;
+  int64 released_quantity = 5;
+  int64 remaining_quantity = 6;
+  ShareReservationStatus status = 7;
+}
+
+message GetHoldingRequest {
+  string symbol = 1;
+}
+
+message GetHoldingsRequest {
+  int32 limit = 1;
+  int32 offset = 2;
+}
+
+message Holding {
+  string holding_id = 1;
+  string symbol = 2;
+  int64 total_quantity = 3;
+  int64 reserved_quantity = 4;
+  int64 available_quantity = 5;
+  int64 average_buy_price_paise = 6;
+  int64 version = 7;
+  string created_at = 8;
+  string updated_at = 9;
+}
+
+message GetHoldingsResponse {
+  repeated Holding holdings = 1;
+  int32 limit = 2;
+  int32 offset = 3;
+}

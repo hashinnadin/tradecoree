@@ -8,10 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -105,6 +107,33 @@ func TestTradingAuthorizationUnaryInterceptor(t *testing.T) {
 			}
 			if called != (test.wantCode == codes.OK) {
 				t.Fatalf("handler called = %t, want %t", called, test.wantCode == codes.OK)
+			}
+		})
+	}
+}
+
+func TestAuthenticatedUserIDRequiresOneValidMetadataValue(t *testing.T) {
+	want := uuid.New()
+	tests := []struct {
+		name string
+		ctx  context.Context
+		ok   bool
+	}{
+		{name: "valid", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", want.String())), ok: true},
+		{name: "missing", ctx: context.Background()},
+		{name: "invalid UUID", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", "invalid"))},
+		{name: "ambiguous", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", want.String(), "user-id", uuid.NewString()))},
+		{name: "nil UUID", ctx: metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", uuid.Nil.String()))},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := authenticatedUserID(test.ctx)
+			if test.ok {
+				if err != nil || got != want {
+					t.Fatalf("user=%s err=%v want=%s", got, err, want)
+				}
+			} else if status.Code(err) != codes.Unauthenticated {
+				t.Fatalf("error=%v, want UNAUTHENTICATED", err)
 			}
 		})
 	}

@@ -10,8 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	portfoliov1 "github.com/hashinnadin/TradeCore/services/portfolio/gen/portfolio/v1"
 	"github.com/hashinnadin/TradeCore/services/portfolio/internal/config"
 	"github.com/hashinnadin/TradeCore/services/portfolio/internal/handler"
+	"github.com/hashinnadin/TradeCore/services/portfolio/internal/repository"
+	"github.com/hashinnadin/TradeCore/services/portfolio/internal/service"
 	"github.com/hashinnadin/TradeCore/services/portfolio/migrations"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
@@ -44,6 +47,8 @@ func main() {
 		slog.Error("Portfolio database migration failed", "error", err)
 		os.Exit(1)
 	}
+	portfolioRepository := repository.NewPortfolioRepository(db)
+	portfolioService := service.NewPortfolioService(portfolioRepository)
 
 	port := os.Getenv("PORTFOLIO_GRPC_PORT")
 	if port == "" {
@@ -59,6 +64,7 @@ func main() {
 		tradingDNSName,
 		grpc.Creds(credentials.NewTLS(tlsConfig)),
 	)
+	portfoliov1.RegisterPortfolioServiceServer(grpcServer, handler.NewPortfolioGRPCServer(portfolioService))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	serveErr := make(chan error, 1)

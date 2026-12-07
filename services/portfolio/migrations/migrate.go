@@ -11,7 +11,7 @@ import (
 //go:embed *.sql
 var files embed.FS
 
-const latestSchemaVersion = 1
+const latestSchemaVersion = 2
 
 func Apply(db *gorm.DB) error {
 	return db.Transaction(func(tx *gorm.DB) error {
