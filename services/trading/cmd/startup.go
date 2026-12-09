@@ -22,6 +22,10 @@ type walletOperationWorkerStarter interface {
 	Start(context.Context) bool
 }
 
+type portfolioOperationWorkerStarter interface {
+	Start(context.Context) bool
+}
+
 // runRecoveryBeforeExpiry enforces startup ordering and prevents expiry
 // processing from starting when recovery could not complete successfully.
 func runRecoveryBeforeExpiry(
@@ -30,7 +34,7 @@ func runRecoveryBeforeExpiry(
 	expiry expiryWorkerStarter,
 	report func(service.RecoverySummary),
 ) (service.RecoverySummary, error) {
-	return runRecoveryBeforeWorkers(ctx, recovery, expiry, nil, report)
+	return runRecoveryBeforeAllWorkers(ctx, recovery, expiry, nil, nil, report)
 }
 
 func runRecoveryBeforeWorkers(
@@ -38,6 +42,17 @@ func runRecoveryBeforeWorkers(
 	recovery orderRecoveryRunner,
 	expiry expiryWorkerStarter,
 	wallet walletOperationWorkerStarter,
+	report func(service.RecoverySummary),
+) (service.RecoverySummary, error) {
+	return runRecoveryBeforeAllWorkers(ctx, recovery, expiry, wallet, nil, report)
+}
+
+func runRecoveryBeforeAllWorkers(
+	ctx context.Context,
+	recovery orderRecoveryRunner,
+	expiry expiryWorkerStarter,
+	wallet walletOperationWorkerStarter,
+	portfolio portfolioOperationWorkerStarter,
 	report func(service.RecoverySummary),
 ) (service.RecoverySummary, error) {
 	summary, err := recovery.Run(ctx)
@@ -53,5 +68,10 @@ func runRecoveryBeforeWorkers(
 	if wallet != nil && !wallet.Start(ctx) {
 		return summary, errWalletOperationWorkerAlreadyStarted
 	}
+	if portfolio != nil && !portfolio.Start(ctx) {
+		return summary, errPortfolioOperationWorkerAlreadyStarted
+	}
 	return summary, nil
 }
+
+var errPortfolioOperationWorkerAlreadyStarted = errors.New("Portfolio operation worker already started")

@@ -20,6 +20,7 @@ type fakeOrderStore struct {
 	orders                  map[string]*model.Order
 	fills                   map[string]*model.Fill
 	walletOperations        map[uuid.UUID]*model.WalletOperation
+	portfolioOperations     map[uuid.UUID]*model.PortfolioOperation
 	createErr               error
 	lookupErr               error
 	getOrderErr             error
@@ -49,9 +50,10 @@ type fakeOrderStore struct {
 
 func newFakeOrderStore() *fakeOrderStore {
 	return &fakeOrderStore{
-		orders:           make(map[string]*model.Order),
-		fills:            make(map[string]*model.Fill),
-		walletOperations: make(map[uuid.UUID]*model.WalletOperation),
+		orders:              make(map[string]*model.Order),
+		fills:               make(map[string]*model.Fill),
+		walletOperations:    make(map[uuid.UUID]*model.WalletOperation),
+		portfolioOperations: make(map[uuid.UUID]*model.PortfolioOperation),
 	}
 }
 
@@ -90,6 +92,23 @@ func (f *fakeOrderStore) CreateOrderWithWalletOperation(_ context.Context, order
 	f.orders[key] = &orderCopy
 	operationCopy := *operation
 	f.walletOperations[order.ID] = &operationCopy
+	return nil
+}
+
+func (f *fakeOrderStore) CreateOrderWithPortfolioOperation(_ context.Context, order *model.Order, operation *model.PortfolioOperation) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return f.createErr
+	}
+	key := fakeStoreKey(order.UserID, order.IdempotencyKey)
+	if _, exists := f.orders[key]; exists {
+		return repository.ErrDuplicateOrderIdempotencyKey
+	}
+	orderCopy := *order
+	f.orders[key] = &orderCopy
+	operationCopy := *operation
+	f.portfolioOperations[order.ID] = &operationCopy
 	return nil
 }
 
@@ -516,6 +535,46 @@ func TestLimitBuyQueuesReservationAndReturnsPending(t *testing.T) {
 	if operation.AmountPaise != price*request.Quantity || operation.Status != model.WalletOperationPending ||
 		operation.Type != model.WalletOperationReserve || operation.IdempotencyKey == "" {
 		t.Fatalf("reservation operation = %+v", operation)
+	}
+}
+
+func TestLimitSellQueuesPortfolioReservationAndReturnsPending(t *testing.T) {
+	store := newFakeOrderStore()
+	price := int64(12345)
+	request := validCreateOrderRequest()
+	request.Side, request.Type, request.LimitPricePaise, request.Quantity = model.OrderSideSell, model.OrderTypeLimit, &price, 3
+	order, err := NewOrderService(store).CreateOrder(context.Background(), request)
+	if err != nil {
+		t.Fatalf("CreateOrder() error = %v", err)
+	}
+	if order.Status != model.OrderStatusPending || order.ReservedQuantity != 0 {
+		t.Fatalf("initial order = status %s reserved quantity %d", order.Status, order.ReservedQuantity)
+	}
+	op := store.portfolioOperations[order.ID]
+	if op == nil {
+		t.Fatal("LIMIT SELL did not create a durable Portfolio operation")
+	}
+	if op.Type != model.PortfolioOperationReserve || op.Status != model.PortfolioOperationPending || op.Symbol != order.Symbol || op.Quantity != order.Quantity || op.UserID != order.UserID || op.IdempotencyKey == "" {
+		t.Fatalf("Portfolio reservation operation = %+v", op)
+	}
+}
+
+func TestLimitSellCreateIsIdempotentAcrossRepeatedRequest(t *testing.T) {
+	store := newFakeOrderStore()
+	price := int64(4567)
+	request := validCreateOrderRequest()
+	request.Side, request.Type, request.LimitPricePaise = model.OrderSideSell, model.OrderTypeLimit, &price
+	service := NewOrderService(store)
+	first, err := service.CreateOrder(context.Background(), request)
+	if err != nil {
+		t.Fatalf("first CreateOrder() error = %v", err)
+	}
+	second, err := service.CreateOrder(context.Background(), request)
+	if err != nil {
+		t.Fatalf("duplicate CreateOrder() error = %v", err)
+	}
+	if second.ID != first.ID || len(store.portfolioOperations) != 1 {
+		t.Fatalf("duplicate returned %s after %s and created %d operations", second.ID, first.ID, len(store.portfolioOperations))
 	}
 }
 

@@ -11,7 +11,7 @@ import (
 //go:embed *.sql
 var files embed.FS
 
-const latestSchemaVersion = 4
+const latestSchemaVersion = 5
 
 // Apply installs Trading Service schema migrations that have not been applied.
 func Apply(db *gorm.DB) error {

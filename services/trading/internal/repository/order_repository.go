@@ -89,6 +89,30 @@ func (r *OrderRepository) CreateOrderWithWalletOperation(
 	})
 }
 
+// CreateOrderWithPortfolioOperation atomically stores a LIMIT SELL order and
+// its durable share-reservation intent.
+func (r *OrderRepository) CreateOrderWithPortfolioOperation(ctx context.Context, order *model.Order, operation *model.PortfolioOperation) error {
+	if order == nil || operation == nil {
+		return errors.New("order and Portfolio operation are required")
+	}
+	if order.Side != model.OrderSideSell || order.Type != model.OrderTypeLimit || operation.OrderID != order.ID || operation.UserID != order.UserID ||
+		operation.Type != model.PortfolioOperationReserve || operation.Symbol != order.Symbol || operation.Quantity != order.Quantity || operation.Quantity <= 0 {
+		return errors.New("Portfolio share reservation does not match LIMIT SELL order")
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(order).Error; err != nil {
+			if isDuplicateOrderIdempotencyError(err) {
+				return fmt.Errorf("create order: %w", ErrDuplicateOrderIdempotencyKey)
+			}
+			return fmt.Errorf("create order: %w", err)
+		}
+		if err := tx.Create(operation).Error; err != nil {
+			return fmt.Errorf("create Portfolio reservation intent: %w", err)
+		}
+		return nil
+	})
+}
+
 // GetOrderByID retrieves an order by its ID.
 func (r *OrderRepository) GetOrderByID(ctx context.Context, orderID uuid.UUID) (*model.Order, error) {
 	if orderID == uuid.Nil {
@@ -471,6 +495,9 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 		if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
 			return err
 		}
+		if err := cancelUnclaimedPortfolioReservation(tx, order.ID); err != nil {
+			return err
+		}
 		result := tx.Model(&model.Order{}).
 			Where("id = ? AND version = ? AND status = ?", order.ID, expectedVersion, from).
 			Updates(map[string]interface{}{
@@ -487,6 +514,11 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 		}
 		if order.ReservedCashPaise > 0 {
 			if err := enqueueReleaseOperation(tx, &order, "expiry"); err != nil {
+				return err
+			}
+		}
+		if order.ReservedQuantity > 0 {
+			if err := enqueuePortfolioRelease(tx, &order); err != nil {
 				return err
 			}
 		}
@@ -525,6 +557,9 @@ func (r *OrderRepository) CancelOrderIfVersion(
 		if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
 			return err
 		}
+		if err := cancelUnclaimedPortfolioReservation(tx, order.ID); err != nil {
+			return err
+		}
 		result := tx.Model(&model.Order{}).
 			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, order.Status).
 			Updates(map[string]interface{}{
@@ -541,6 +576,11 @@ func (r *OrderRepository) CancelOrderIfVersion(
 		}
 		if order.ReservedCashPaise > 0 {
 			if err := enqueueReleaseOperation(tx, &order, "cancel"); err != nil {
+				return err
+			}
+		}
+		if order.ReservedQuantity > 0 {
+			if err := enqueuePortfolioRelease(tx, &order); err != nil {
 				return err
 			}
 		}
@@ -595,6 +635,9 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 			if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
 				return err
 			}
+			if err := cancelUnclaimedPortfolioReservation(tx, order.ID); err != nil {
+				return err
+			}
 		}
 		updates := map[string]interface{}{
 			"status":     to,
@@ -618,6 +661,11 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 		}
 		if model.IsTerminalOrderStatus(to) && order.ReservedCashPaise > 0 {
 			if err := enqueueReleaseOperation(tx, &order, string(to)); err != nil {
+				return err
+			}
+		}
+		if model.IsTerminalOrderStatus(to) && order.ReservedQuantity > 0 {
+			if err := enqueuePortfolioRelease(tx, &order); err != nil {
 				return err
 			}
 		}
@@ -673,6 +721,20 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 				return err
 			}
 		}
+		if order.Side == model.OrderSideSell && order.Type == model.OrderTypeLimit {
+			var operation model.PortfolioOperation
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ? AND operation_type = ?", orderID, model.PortfolioOperationReserve).First(&operation).Error
+			if err == nil {
+				if operation.Status != model.PortfolioOperationPending || operation.Attempts != 0 {
+					return nil
+				}
+				if err := tx.Model(&model.PortfolioOperation{}).Where("id = ?", operation.ID).Updates(map[string]interface{}{"quantity": quantity, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
+					return fmt.Errorf("update queued Portfolio reservation quantity: %w", err)
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
 		result := tx.Model(&model.Order{}).
 			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, model.OrderStatusPending).
 			Updates(map[string]interface{}{
@@ -714,6 +776,24 @@ func cancelUnclaimedReservation(tx *gorm.DB, orderID uuid.UUID) error {
 				"updated_at": gorm.Expr("clock_timestamp()"),
 			}).Error; err != nil {
 			return fmt.Errorf("cancel unclaimed Wallet reservation: %w", err)
+		}
+	}
+	return nil
+}
+
+func cancelUnclaimedPortfolioReservation(tx *gorm.DB, orderID uuid.UUID) error {
+	var operation model.PortfolioOperation
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ? AND operation_type = ?", orderID, model.PortfolioOperationReserve).First(&operation).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load Portfolio reservation operation: %w", err)
+	}
+	if operation.Status == model.PortfolioOperationPending && operation.Attempts == 0 {
+		if err := tx.Model(&model.PortfolioOperation{}).Where("id = ? AND status = ? AND attempts = 0", operation.ID, model.PortfolioOperationPending).
+			Updates(map[string]interface{}{"status": model.PortfolioOperationCancelled, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
+			return fmt.Errorf("cancel unclaimed Portfolio reservation: %w", err)
 		}
 	}
 	return nil

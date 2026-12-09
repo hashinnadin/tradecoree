@@ -53,6 +53,7 @@ var (
 type OrderStore interface {
 	CreateOrder(context.Context, *model.Order) error
 	CreateOrderWithWalletOperation(context.Context, *model.Order, *model.WalletOperation) error
+	CreateOrderWithPortfolioOperation(context.Context, *model.Order, *model.PortfolioOperation) error
 	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
 	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
 	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
@@ -171,6 +172,13 @@ func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderReque
 			AvailableAt:    now,
 		}
 		createErr = s.orders.CreateOrderWithWalletOperation(ctx, order, operation)
+	} else if request.Side == model.OrderSideSell && request.Type == model.OrderTypeLimit {
+		operation := &model.PortfolioOperation{
+			OrderID: order.ID, UserID: order.UserID, Type: model.PortfolioOperationReserve,
+			Status: model.PortfolioOperationPending, Symbol: order.Symbol, Quantity: order.Quantity,
+			IdempotencyKey: "order:" + order.ID.String() + ":portfolio-reserve", AvailableAt: now,
+		}
+		createErr = s.orders.CreateOrderWithPortfolioOperation(ctx, order, operation)
 	} else {
 		createErr = s.orders.CreateOrder(ctx, order)
 	}

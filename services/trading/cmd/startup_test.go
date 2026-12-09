@@ -97,6 +97,23 @@ func TestRunRecoveryBeforeWorkersStartsExpiryThenWallet(t *testing.T) {
 	}
 }
 
+func TestRunRecoveryBeforeAllWorkersStartsPortfolioAfterRecovery(t *testing.T) {
+	steps := make([]string, 0, 4)
+	recovery := &fakeStartupRecovery{steps: &steps}
+	expiry := &fakeExpiryStarter{result: true, steps: &steps}
+	wallet := &fakeExpiryStarter{result: true, steps: &steps, name: "wallet"}
+	portfolio := &fakeExpiryStarter{result: true, steps: &steps, name: "portfolio"}
+	if _, err := runRecoveryBeforeAllWorkers(context.Background(), recovery, expiry, wallet, portfolio, nil); err != nil {
+		t.Fatalf("startup error = %v", err)
+	}
+	want := []string{"recovery", "expiry", "wallet", "portfolio"}
+	for i := range want {
+		if steps[i] != want[i] {
+			t.Fatalf("startup steps = %v, want %v", steps, want)
+		}
+	}
+}
+
 func TestRunRecoveryFailurePreventsBothWorkers(t *testing.T) {
 	steps := make([]string, 0, 3)
 	recovery := &fakeStartupRecovery{steps: &steps, err: errors.New("recovery unavailable")}
