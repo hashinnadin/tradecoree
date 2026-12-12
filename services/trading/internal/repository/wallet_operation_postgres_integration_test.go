@@ -166,12 +166,14 @@ func TestWalletOperationPostgresClaimAndLateReservationCompensation(t *testing.T
 	if err := opRepo.CompleteReservation(ctx, expiredClaim); err != nil {
 		t.Fatalf("complete reservation after order expiry: %v", err)
 	}
+	cancelled = model.Order{}
 	if err := db.First(&cancelled, "id = ?", expiredOrder.ID).Error; err != nil {
 		t.Fatal(err)
 	}
 	if cancelled.Status != model.OrderStatusExpired || cancelled.ReservedCashPaise != 2000 {
 		t.Fatalf("order after late reservation/expiry = status %s, reserved %d", cancelled.Status, cancelled.ReservedCashPaise)
 	}
+	release = model.WalletOperation{}
 	if err := db.Where("order_id = ? AND operation_type = ? AND status = ?", expiredOrder.ID,
 		model.WalletOperationRelease, model.WalletOperationPending).First(&release).Error; err != nil {
 		t.Fatalf("load expiry compensation: %v", err)

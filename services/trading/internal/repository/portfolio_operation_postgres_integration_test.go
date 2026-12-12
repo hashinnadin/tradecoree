@@ -14,6 +14,13 @@ import (
 
 func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t *testing.T) {
 	db := openTradingTestDatabase(t)
+	var migrationV5Applied bool
+	if err := db.Raw("SELECT EXISTS (SELECT 1 FROM trading_schema_migrations WHERE version = 5)").Scan(&migrationV5Applied).Error; err != nil {
+		t.Fatalf("verify Trading migration v5 record: %v", err)
+	}
+	if !migrationV5Applied {
+		t.Fatal("Trading migration v5 was not applied")
+	}
 	orders := repository.NewOrderRepository(db)
 	operations := repository.NewPortfolioOperationRepository(db)
 	orderService := service.NewOrderService(orders)
@@ -51,6 +58,47 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 		return order
 	}
 
+	unclaimed := create("portfolio-cancel-before-"+uuid.NewString(), model.TimeInForceGTC, nil)
+	if repeated, err := orderService.CreateOrder(ctx, service.CreateOrderRequest{UserID: userID, IdempotencyKey: unclaimed.IdempotencyKey, Symbol: unclaimed.Symbol, Side: unclaimed.Side, Type: unclaimed.Type, Quantity: unclaimed.Quantity, LimitPricePaise: unclaimed.LimitPricePaise}); err != nil || repeated.ID != unclaimed.ID {
+		t.Fatalf("duplicate LIMIT SELL request = %+v, %v", repeated, err)
+	}
+	if cancelled, err := orderService.CancelOrder(ctx, userID, unclaimed.ID); err != nil || cancelled.Status != model.OrderStatusCancelled {
+		t.Fatalf("cancel before reservation = %+v, %v", cancelled, err)
+	}
+	var unclaimedReserve model.PortfolioOperation
+	if err := db.Where("order_id = ? AND operation_type = ?", unclaimed.ID, model.PortfolioOperationReserve).First(&unclaimedReserve).Error; err != nil {
+		t.Fatalf("load unclaimed reserve: %v", err)
+	}
+	if unclaimedReserve.Status != model.PortfolioOperationCancelled {
+		t.Fatalf("unclaimed reserve status = %s", unclaimedReserve.Status)
+	}
+	var opCount int64
+	if err := db.Model(&model.PortfolioOperation{}).Where("order_id = ?", unclaimed.ID).Count(&opCount).Error; err != nil || opCount != 1 {
+		t.Fatalf("duplicate request operation count = %d, err %v", opCount, err)
+	}
+
+	cancelRace := create("portfolio-cancel-race-"+uuid.NewString(), model.TimeInForceGTC, nil)
+	cancelClaim, err := operations.ClaimNext(ctx, time.Minute)
+	if err != nil || cancelClaim == nil || cancelClaim.OrderID != cancelRace.ID {
+		t.Fatalf("claim cancellation race reservation = %+v, %v", cancelClaim, err)
+	}
+	if cancelled, err := orderService.CancelOrder(ctx, userID, cancelRace.ID); err != nil || cancelled.Status != model.OrderStatusCancelled {
+		t.Fatalf("cancel in-flight reservation = %+v, %v", cancelled, err)
+	}
+	if err := operations.CompleteReservation(ctx, cancelClaim); err != nil {
+		t.Fatalf("complete late reservation after cancellation: %v", err)
+	}
+	release := model.PortfolioOperation{}
+	if err := db.Where("order_id = ? AND operation_type = ?", cancelRace.ID, model.PortfolioOperationRelease).First(&release).Error; err != nil {
+		t.Fatalf("load cancellation compensation: %v", err)
+	}
+	if release.Status != model.PortfolioOperationPending || release.Quantity != cancelRace.Quantity {
+		t.Fatalf("cancellation compensation = %+v", release)
+	}
+	if err := db.Model(&model.PortfolioOperation{}).Where("id = ?", release.ID).Update("status", model.PortfolioOperationSucceeded).Error; err != nil {
+		t.Fatalf("complete fixture cancellation compensation: %v", err)
+	}
+
 	first := create("portfolio-cancel-"+uuid.NewString(), model.TimeInForceGTC, nil)
 	claimed, err := operations.ClaimNext(ctx, time.Minute)
 	if err != nil || claimed == nil || claimed.OrderID != first.ID {
@@ -66,7 +114,7 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	if updated, err := orders.CancelOrderIfVersion(ctx, userID, first.ID, stored.Version); err != nil || !updated {
 		t.Fatalf("cancel reserved order = %t, %v", updated, err)
 	}
-	var release model.PortfolioOperation
+	release = model.PortfolioOperation{}
 	if err := db.Where("order_id = ? AND operation_type = ?", first.ID, model.PortfolioOperationRelease).First(&release).Error; err != nil {
 		t.Fatalf("load cancellation release: %v", err)
 	}
@@ -110,10 +158,84 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	if err != nil || stored.Status != model.OrderStatusExpired || stored.ReservedQuantity != second.Quantity {
 		t.Fatalf("late reservation order = %+v, err=%v", stored, err)
 	}
+	release = model.PortfolioOperation{}
 	if err := db.Where("order_id = ? AND operation_type = ?", second.ID, model.PortfolioOperationRelease).First(&release).Error; err != nil {
 		t.Fatalf("load compensating release: %v", err)
 	}
 	if release.Status != model.PortfolioOperationPending || release.Quantity != second.Quantity {
 		t.Fatalf("compensating release = %+v", release)
+	}
+	if err := db.Model(&model.PortfolioOperation{}).Where("id = ?", release.ID).Update("status", model.PortfolioOperationSucceeded).Error; err != nil {
+		t.Fatalf("complete fixture compensation: %v", err)
+	}
+
+	future = time.Now().UTC().Add(time.Hour)
+	third := create("portfolio-expiry-after-reserve-"+uuid.NewString(), model.TimeInForceGTD, &future)
+	thirdClaim, err := operations.ClaimNext(ctx, time.Minute)
+	if err != nil || thirdClaim == nil || thirdClaim.OrderID != third.ID {
+		t.Fatalf("claim third reservation = %+v, %v", thirdClaim, err)
+	}
+	if err := operations.CompleteReservation(ctx, thirdClaim); err != nil {
+		t.Fatalf("complete third reservation: %v", err)
+	}
+	thirdStored, err := orders.GetOrderByID(ctx, third.ID)
+	if err != nil || thirdStored.Status != model.OrderStatusReserved {
+		t.Fatalf("third order = %+v, %v", thirdStored, err)
+	}
+	if err := db.Model(&model.Order{}).Where("id = ?", third.ID).Update("expire_at", past).Error; err != nil {
+		t.Fatalf("expire reserved fixture: %v", err)
+	}
+	candidates, err = orders.GetExpiredOrders(ctx, time.Now().UTC(), 10)
+	if err != nil {
+		t.Fatalf("find reserved expired order: %v", err)
+	}
+	found = false
+	for _, candidate := range candidates {
+		if candidate.ID == third.ID {
+			found = true
+			if updated, expireErr := orders.ExpireOrderIfVersion(ctx, candidate.ID, candidate.Version, candidate.Status, time.Now().UTC()); expireErr != nil || !updated {
+				t.Fatalf("expire reserved order = %t, %v", updated, expireErr)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("reserved GTD order was not found by expiry worker query")
+	}
+	release = model.PortfolioOperation{}
+	if err := db.Where("order_id = ? AND operation_type = ?", third.ID, model.PortfolioOperationRelease).First(&release).Error; err != nil {
+		t.Fatalf("load post-reservation expiry release: %v", err)
+	}
+	if release.Status != model.PortfolioOperationPending || release.Quantity != third.Quantity {
+		t.Fatalf("post-reservation expiry release = %+v", release)
+	}
+}
+
+func TestTradingPostgresLimitBuyWalletReservationRemainsIntact(t *testing.T) {
+	db := openTradingTestDatabase(t)
+	repo := repository.NewOrderRepository(db)
+	orders := service.NewOrderService(repo)
+	ctx := context.Background()
+	userID := uuid.New()
+	price := int64(2500)
+	order, err := orders.CreateOrder(ctx, service.CreateOrderRequest{UserID: userID, IdempotencyKey: "wallet-regression-" + uuid.NewString(), Symbol: "INFY", Side: model.OrderSideBuy, Type: model.OrderTypeLimit, Quantity: 4, LimitPricePaise: &price})
+	if err != nil {
+		t.Fatalf("create LIMIT BUY: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("order_id = ?", order.ID).Delete(&model.WalletOperation{}).Error; err != nil {
+				return err
+			}
+			return tx.Delete(&model.Order{}, "id = ?", order.ID).Error
+		}); err != nil {
+			t.Errorf("clean up LIMIT BUY fixture: %v", err)
+		}
+	})
+	var operation model.WalletOperation
+	if err := db.Where("order_id = ? AND operation_type = ?", order.ID, model.WalletOperationReserve).First(&operation).Error; err != nil {
+		t.Fatalf("load Wallet reservation intent: %v", err)
+	}
+	if order.Status != model.OrderStatusPending || order.ReservedCashPaise != 0 || operation.AmountPaise != price*order.Quantity || operation.Status != model.WalletOperationPending {
+		t.Fatalf("LIMIT BUY order/operation = %+v / %+v", order, operation)
 	}
 }
