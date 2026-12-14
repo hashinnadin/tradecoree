@@ -44,7 +44,7 @@ func (book *OrderBook) removeNodeLocked(node *OrderNode) {
 	} else {
 		node.Next.Prev = node.Prev
 	}
-	delete(book.ordersByID, orderID)
+	delete(book.ordersByID, node.Order.ID)
 	node.Prev = nil
 	node.Next = nil
 	node.Level = nil
