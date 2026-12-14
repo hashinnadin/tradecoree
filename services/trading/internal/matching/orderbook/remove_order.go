@@ -19,7 +19,18 @@ func (book *OrderBook) RemoveOrder(orderID string) error {
 	if !exists {
 		return fmt.Errorf("%w: %s", ErrOrderNotFound, orderID)
 	}
+	if node.Level == nil {
+		return fmt.Errorf("order %s has no price level", orderID)
+	}
+	if node.Order.Side != matchingmodel.SideBuy && node.Order.Side != matchingmodel.SideSell {
+		return fmt.Errorf("cannot remove order with unsupported side %q", node.Order.Side)
+	}
+	book.removeNodeLocked(node)
+	return nil
+}
 
+// removeNodeLocked unlinks a known-valid node. The caller must hold book.mu.
+func (book *OrderBook) removeNodeLocked(node *OrderNode) {
 	level := node.Level
 	side := node.Order.Side
 	price := level.Price
@@ -46,11 +57,8 @@ func (book *OrderBook) RemoveOrder(orderID string) error {
 		case matchingmodel.SideSell:
 			delete(book.sellLevels, price)
 			book.sellPrices = removeSortedPrice(book.sellPrices, price, false)
-		default:
-			return fmt.Errorf("cannot clean price level with unsupported side %q", side)
 		}
 	}
-	return nil
 }
 
 // removeSortedPrice removes price from an ascending or descending price index.
