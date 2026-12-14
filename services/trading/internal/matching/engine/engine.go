@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/orderbook"
@@ -13,6 +14,7 @@ var ErrInvalidSymbol = errors.New("stock symbol is required")
 
 // Engine owns the order books used by the Trading Service matching engine.
 type Engine struct {
+	mu    sync.Mutex
 	books map[string]*orderbook.OrderBook
 }
 
@@ -28,6 +30,9 @@ func (engine *Engine) GetOrCreateOrderBook(symbol string) (*orderbook.OrderBook,
 	if symbol == "" {
 		return nil, ErrInvalidSymbol
 	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
 	if book, exists := engine.books[symbol]; exists {
 		return book, nil
 	}
@@ -38,10 +43,10 @@ func (engine *Engine) GetOrCreateOrderBook(symbol string) (*orderbook.OrderBook,
 
 // AddOrderToBook validates an order and adds it to the book for its symbol.
 func (engine *Engine) AddOrderToBook(order matchingmodel.Order) error {
+	order.Symbol = normalizeSymbol(order.Symbol)
 	if err := order.Validate(); err != nil {
 		return fmt.Errorf("validate matching order: %w", err)
 	}
-	order.Symbol = normalizeSymbol(order.Symbol)
 	book, err := engine.GetOrCreateOrderBook(order.Symbol)
 	if err != nil {
 		return err
@@ -50,6 +55,29 @@ func (engine *Engine) AddOrderToBook(order matchingmodel.Order) error {
 		return fmt.Errorf("add order to %s book: %w", order.Symbol, err)
 	}
 	return nil
+}
+
+// MatchIncomingOrder normalizes and validates an order, then delegates matching
+// to the OrderBook for its symbol. The book registry lock is released before
+// matching; OrderBook provides synchronization for its own mutations.
+func (engine *Engine) MatchIncomingOrder(order matchingmodel.Order) ([]orderbook.MatchResult, matchingmodel.Order, error) {
+	order.Symbol = normalizeSymbol(order.Symbol)
+	if order.Symbol == "" {
+		return nil, order, ErrInvalidSymbol
+	}
+	if err := order.Validate(); err != nil {
+		return nil, order, fmt.Errorf("validate matching order: %w", err)
+	}
+
+	book, err := engine.GetOrCreateOrderBook(order.Symbol)
+	if err != nil {
+		return nil, order, err
+	}
+	results, updatedOrder, err := book.MatchIncomingOrder(order)
+	if err != nil {
+		return nil, updatedOrder, fmt.Errorf("match order in %s book: %w", order.Symbol, err)
+	}
+	return results, updatedOrder, nil
 }
 
 func normalizeSymbol(symbol string) string {

@@ -140,6 +140,120 @@ func TestAddOrderToBookRejectsDuplicateID(t *testing.T) {
 	}
 }
 
+func TestMatchIncomingOrderMatchesBuyAgainstSell(t *testing.T) {
+	engine := NewEngine()
+	sell := validEngineOrder("sell-1", "INFY")
+	sell.Side, sell.PricePaise, sell.Quantity, sell.RemainingQty = matchingmodel.SideSell, 100, 2, 2
+	if err := engine.AddOrderToBook(sell); err != nil {
+		t.Fatal(err)
+	}
+
+	buy := validEngineOrder("buy-1", " infy ")
+	buy.PricePaise, buy.Quantity, buy.RemainingQty = 110, 2, 2
+	results, updated, err := engine.MatchIncomingOrder(buy)
+	if err != nil {
+		t.Fatalf("MatchIncomingOrder() error = %v", err)
+	}
+	if len(results) != 1 || results[0].BuyOrder.ID != buy.ID || results[0].SellOrder.ID != sell.ID || results[0].Quantity != 2 {
+		t.Fatalf("match results = %+v", results)
+	}
+	if updated.RemainingQty != 0 || updated.Symbol != "INFY" {
+		t.Fatalf("updated incoming order = %+v; want filled order with normalized symbol", updated)
+	}
+}
+
+func TestMatchIncomingOrderMatchesSellAgainstBuy(t *testing.T) {
+	engine := NewEngine()
+	buy := validEngineOrder("buy-1", "INFY")
+	buy.PricePaise = 110
+	if err := engine.AddOrderToBook(buy); err != nil {
+		t.Fatal(err)
+	}
+
+	sell := validEngineOrder("sell-1", "INFY")
+	sell.Side, sell.PricePaise = matchingmodel.SideSell, 100
+	results, updated, err := engine.MatchIncomingOrder(sell)
+	if err != nil {
+		t.Fatalf("MatchIncomingOrder() error = %v", err)
+	}
+	if len(results) != 1 || results[0].BuyOrder.ID != buy.ID || results[0].SellOrder.ID != sell.ID {
+		t.Fatalf("match results = %+v", results)
+	}
+	if updated.RemainingQty != 0 {
+		t.Fatalf("updated incoming remaining quantity = %d; want 0", updated.RemainingQty)
+	}
+}
+
+func TestMatchIncomingOrderSupportsMultipleFills(t *testing.T) {
+	engine := NewEngine()
+	for _, resting := range []matchingmodel.Order{
+		{ID: "sell-1", Symbol: "INFY", Side: matchingmodel.SideSell, PricePaise: 100, Quantity: 2, RemainingQty: 2, CreatedAt: time.Now()},
+		{ID: "sell-2", Symbol: "INFY", Side: matchingmodel.SideSell, PricePaise: 105, Quantity: 3, RemainingQty: 3, CreatedAt: time.Now()},
+	} {
+		if err := engine.AddOrderToBook(resting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	incoming := validEngineOrder("buy-1", "INFY")
+	incoming.PricePaise, incoming.Quantity, incoming.RemainingQty = 110, 5, 5
+	results, updated, err := engine.MatchIncomingOrder(incoming)
+	if err != nil {
+		t.Fatalf("MatchIncomingOrder() error = %v", err)
+	}
+	if len(results) != 2 || results[0].SellOrder.ID != "sell-1" || results[1].SellOrder.ID != "sell-2" {
+		t.Fatalf("match results = %+v; want fills against sell-1 then sell-2", results)
+	}
+	if updated.RemainingQty != 0 {
+		t.Fatalf("updated incoming remaining quantity = %d; want 0", updated.RemainingQty)
+	}
+}
+
+func TestMatchIncomingOrderAddsPartialRemainderToBook(t *testing.T) {
+	engine := NewEngine()
+	sell := validEngineOrder("sell-1", "INFY")
+	sell.Side, sell.PricePaise, sell.Quantity, sell.RemainingQty = matchingmodel.SideSell, 100, 2, 2
+	if err := engine.AddOrderToBook(sell); err != nil {
+		t.Fatal(err)
+	}
+	incoming := validEngineOrder("buy-1", "INFY")
+	incoming.PricePaise, incoming.Quantity, incoming.RemainingQty = 110, 5, 5
+	results, updated, err := engine.MatchIncomingOrder(incoming)
+	if err != nil {
+		t.Fatalf("MatchIncomingOrder() error = %v", err)
+	}
+	if len(results) != 1 || updated.RemainingQty != 3 {
+		t.Fatalf("results=%+v updated=%+v; want one fill and remainder 3", results, updated)
+	}
+	best, err := engine.books["INFY"].GetBestBuy()
+	if err != nil || best.ID != incoming.ID || best.RemainingQty != 3 {
+		t.Fatalf("book best BUY = %+v, err=%v; want incoming remainder", best, err)
+	}
+}
+
+func TestMatchIncomingOrderKeepsSymbolsSeparate(t *testing.T) {
+	engine := NewEngine()
+	sell := validEngineOrder("sell-1", "INFY")
+	sell.Side, sell.PricePaise = matchingmodel.SideSell, 100
+	if err := engine.AddOrderToBook(sell); err != nil {
+		t.Fatal(err)
+	}
+	buy := validEngineOrder("buy-1", "TCS")
+	buy.PricePaise = 110
+	results, updated, err := engine.MatchIncomingOrder(buy)
+	if err != nil {
+		t.Fatalf("MatchIncomingOrder() error = %v", err)
+	}
+	if len(results) != 0 || updated.RemainingQty != buy.Quantity {
+		t.Fatalf("results=%+v updated=%+v; different symbols must not match", results, updated)
+	}
+	if _, err := engine.books["INFY"].GetBestSell(); err != nil {
+		t.Fatalf("INFY resting order was changed: %v", err)
+	}
+	if best, err := engine.books["TCS"].GetBestBuy(); err != nil || best.ID != buy.ID {
+		t.Fatalf("TCS incoming order = %+v, err=%v", best, err)
+	}
+}
+
 func validEngineOrder(id, symbol string) matchingmodel.Order {
 	return matchingmodel.Order{
 		ID: id, Symbol: symbol, Side: matchingmodel.SideBuy,
