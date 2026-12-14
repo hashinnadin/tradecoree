@@ -44,6 +44,24 @@ func (engine *Engine) GetOrCreateOrderBook(symbol string) (*orderbook.OrderBook,
 	return book, nil
 }
 
+// GetOrderBook returns the existing book for a normalized symbol without
+// creating a new one.
+func (engine *Engine) GetOrderBook(symbol string) (*orderbook.OrderBook, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return nil, ErrInvalidSymbol
+	}
+
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+
+	book, exists := engine.books[symbol]
+	if !exists {
+		return nil, fmt.Errorf("%w: %s", ErrOrderBookNotFound, symbol)
+	}
+	return book, nil
+}
+
 // AddOrderToBook validates an order and adds it to the book for its symbol.
 func (engine *Engine) AddOrderToBook(order matchingmodel.Order) error {
 	order.Symbol = normalizeSymbol(order.Symbol)

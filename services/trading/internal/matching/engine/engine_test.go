@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -76,6 +77,58 @@ func TestGetOrCreateOrderBookRejectsEmptySymbol(t *testing.T) {
 	if len(engine.books) != 0 {
 		t.Fatal("invalid symbol created an order book")
 	}
+}
+
+func TestGetOrderBookReturnsExistingBookWithNormalizedSymbol(t *testing.T) {
+	engine := NewEngine()
+	want, err := engine.GetOrCreateOrderBook("INFY")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := engine.GetOrderBook(" infy ")
+	if err != nil {
+		t.Fatalf("GetOrderBook() error = %v", err)
+	}
+	if got != want {
+		t.Fatal("GetOrderBook() returned a different OrderBook")
+	}
+}
+
+func TestGetOrderBookRejectsMissingBookWithoutCreatingIt(t *testing.T) {
+	engine := NewEngine()
+	if book, err := engine.GetOrderBook("UNKNOWN"); book != nil || !errors.Is(err, ErrOrderBookNotFound) {
+		t.Fatalf("GetOrderBook() = %v, %v; want nil, ErrOrderBookNotFound", book, err)
+	}
+	if len(engine.books) != 0 {
+		t.Fatal("GetOrderBook() created a book for an unknown symbol")
+	}
+}
+
+func TestGetOrderBookSupportsConcurrentReads(t *testing.T) {
+	engine := NewEngine()
+	want, err := engine.GetOrCreateOrderBook("INFY")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const readers = 20
+	var wg sync.WaitGroup
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := engine.GetOrderBook(" infy ")
+			if err != nil {
+				t.Errorf("GetOrderBook() error = %v", err)
+				return
+			}
+			if got != want {
+				t.Errorf("GetOrderBook() returned %p, want %p", got, want)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestAddOrderToBookRoutesAndNormalizesSymbol(t *testing.T) {
