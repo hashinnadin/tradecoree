@@ -28,7 +28,13 @@ func (book *OrderBook) AddOrder(order matchingmodel.Order) error {
 	if _, exists := book.ordersByID[order.ID]; exists {
 		return fmt.Errorf("%w: %s", ErrDuplicateOrderID, order.ID)
 	}
+	book.addOrderLocked(order)
+	return nil
+}
 
+// addOrderLocked inserts an already-validated, unique order. The caller must
+// hold book.mu.
+func (book *OrderBook) addOrderLocked(order matchingmodel.Order) {
 	price := order.PricePaise
 	switch order.Side {
 	case matchingmodel.SideBuy:
@@ -50,7 +56,6 @@ func (book *OrderBook) AddOrder(order matchingmodel.Order) error {
 	default:
 		// Validate currently rejects unknown sides. Keep this guard so a future
 		// side change cannot create an order without a price-level index.
-		return fmt.Errorf("invalid matching order: unsupported side %q", order.Side)
+		return
 	}
-	return nil
 }

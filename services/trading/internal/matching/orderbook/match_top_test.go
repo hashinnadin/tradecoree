@@ -2,6 +2,7 @@ package orderbook
 
 import (
 	"testing"
+	"time"
 
 	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
 )
@@ -83,13 +84,51 @@ func TestMatchTopReturnsNoMatchWhenEitherSideIsEmpty(t *testing.T) {
 	}
 }
 
+func TestMatchTopUsesRestingOrderPrice(t *testing.T) {
+	earlier := time.Date(2026, time.December, 14, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Second)
+	tests := []struct {
+		name               string
+		buyPrice           int64
+		sellPrice          int64
+		buyCreatedAt       time.Time
+		sellCreatedAt      time.Time
+		wantExecutionPrice int64
+	}{
+		{name: "resting BUY", buyPrice: 1050, sellPrice: 1000, buyCreatedAt: earlier, sellCreatedAt: later, wantExecutionPrice: 1050},
+		{name: "resting SELL", buyPrice: 1050, sellPrice: 1000, buyCreatedAt: later, sellCreatedAt: earlier, wantExecutionPrice: 1000},
+		{name: "equal prices", buyPrice: 1000, sellPrice: 1000, buyCreatedAt: earlier, sellCreatedAt: later, wantExecutionPrice: 1000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			book := NewOrderBook()
+			addTimedMatchTestOrder(t, book, "buy", matchingmodel.SideBuy, tt.buyPrice, 2, tt.buyCreatedAt)
+			addTimedMatchTestOrder(t, book, "sell", matchingmodel.SideSell, tt.sellPrice, 2, tt.sellCreatedAt)
+			match, ok := book.MatchTop()
+			if !ok {
+				t.Fatal("MatchTop() did not match crossing orders")
+			}
+			if match.ExecutionPricePaise != tt.wantExecutionPrice {
+				t.Fatalf("execution price = %d, want %d", match.ExecutionPricePaise, tt.wantExecutionPrice)
+			}
+		})
+	}
+}
+
 func addMatchTestOrder(t *testing.T, book *OrderBook, id string, side matchingmodel.Side, price, quantity int64) {
+	t.Helper()
+	order := testMatchingOrder(id)
+	addTimedMatchTestOrder(t, book, id, side, price, quantity, order.CreatedAt)
+}
+
+func addTimedMatchTestOrder(t *testing.T, book *OrderBook, id string, side matchingmodel.Side, price, quantity int64, createdAt time.Time) {
 	t.Helper()
 	order := testMatchingOrder(id)
 	order.Side = side
 	order.PricePaise = price
 	order.Quantity = quantity
 	order.RemainingQty = quantity
+	order.CreatedAt = createdAt
 	if err := book.AddOrder(order); err != nil {
 		t.Fatalf("AddOrder(%s) error = %v", id, err)
 	}

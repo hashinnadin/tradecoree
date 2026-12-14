@@ -4,9 +4,10 @@ import matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal
 
 // MatchResult contains order snapshots after applying the matched quantity.
 type MatchResult struct {
-	BuyOrder  matchingmodel.Order
-	SellOrder matchingmodel.Order
-	Quantity  int64
+	BuyOrder            matchingmodel.Order
+	SellOrder           matchingmodel.Order
+	Quantity            int64
+	ExecutionPricePaise int64
 }
 
 // MatchTop matches the highest BUY against the lowest SELL once. It returns
@@ -15,33 +16,67 @@ func (book *OrderBook) MatchTop() (MatchResult, bool) {
 	book.mu.Lock()
 	defer book.mu.Unlock()
 
-	if len(book.buyPrices) == 0 || len(book.sellPrices) == 0 {
+	buyNode, sellNode := book.bestBuyNodeLocked(), book.bestSellNodeLocked()
+	if buyNode == nil || sellNode == nil || !pricesCross(buyNode.Order.PricePaise, sellNode.Order.PricePaise) ||
+		buyNode.Order.RemainingQty <= 0 || sellNode.Order.RemainingQty <= 0 {
 		return MatchResult{}, false
 	}
 
-	buyLevel := book.buyLevels[book.buyPrices[0]]
-	sellLevel := book.sellLevels[book.sellPrices[0]]
-	if buyLevel == nil || buyLevel.Head == nil || sellLevel == nil || sellLevel.Head == nil {
-		return MatchResult{}, false
+	// Equal timestamps use the BUY price as a deterministic fallback because
+	// the order model has no cross-side arrival sequence.
+	restingOrder := &buyNode.Order
+	if sellNode.Order.CreatedAt.Before(buyNode.Order.CreatedAt) {
+		restingOrder = &sellNode.Order
 	}
-	buyNode, sellNode := buyLevel.Head, sellLevel.Head
-	if buyNode.Order.PricePaise < sellNode.Order.PricePaise || buyNode.Order.RemainingQty <= 0 || sellNode.Order.RemainingQty <= 0 {
-		return MatchResult{}, false
-	}
+	return book.matchOrdersLocked(&buyNode.Order, &sellNode.Order, buyNode, sellNode, restingOrder), true
+}
 
-	quantity := buyNode.Order.RemainingQty
-	if sellNode.Order.RemainingQty < quantity {
-		quantity = sellNode.Order.RemainingQty
+func (book *OrderBook) bestBuyNodeLocked() *OrderNode {
+	if len(book.buyPrices) == 0 {
+		return nil
 	}
-	buyNode.Order.RemainingQty -= quantity
-	sellNode.Order.RemainingQty -= quantity
-	result := MatchResult{BuyOrder: buyNode.Order, SellOrder: sellNode.Order, Quantity: quantity}
+	level := book.buyLevels[book.buyPrices[0]]
+	if level == nil {
+		return nil
+	}
+	return level.Head
+}
 
-	if buyNode.Order.RemainingQty == 0 {
+func (book *OrderBook) bestSellNodeLocked() *OrderNode {
+	if len(book.sellPrices) == 0 {
+		return nil
+	}
+	level := book.sellLevels[book.sellPrices[0]]
+	if level == nil {
+		return nil
+	}
+	return level.Head
+}
+
+func pricesCross(buyPrice, sellPrice int64) bool { return buyPrice >= sellPrice }
+
+// matchOrdersLocked applies one match. Incoming orders have a nil node and are
+// updated in place; resting orders are unlinked when fully filled.
+func (book *OrderBook) matchOrdersLocked(
+	buyOrder, sellOrder *matchingmodel.Order,
+	buyNode, sellNode *OrderNode,
+	restingOrder *matchingmodel.Order,
+) MatchResult {
+	quantity := buyOrder.RemainingQty
+	if sellOrder.RemainingQty < quantity {
+		quantity = sellOrder.RemainingQty
+	}
+	buyOrder.RemainingQty -= quantity
+	sellOrder.RemainingQty -= quantity
+	result := MatchResult{
+		BuyOrder: *buyOrder, SellOrder: *sellOrder,
+		Quantity: quantity, ExecutionPricePaise: restingOrder.PricePaise,
+	}
+	if buyNode != nil && buyOrder.RemainingQty == 0 {
 		book.removeNodeLocked(buyNode)
 	}
-	if sellNode.Order.RemainingQty == 0 {
+	if sellNode != nil && sellOrder.RemainingQty == 0 {
 		book.removeNodeLocked(sellNode)
 	}
-	return result, true
+	return result
 }
