@@ -10,7 +10,10 @@ import (
 	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/orderbook"
 )
 
-var ErrInvalidSymbol = errors.New("stock symbol is required")
+var (
+	ErrInvalidSymbol     = errors.New("stock symbol is required")
+	ErrOrderBookNotFound = errors.New("order book not found")
+)
 
 // Engine owns the order books used by the Trading Service matching engine.
 type Engine struct {
@@ -78,6 +81,28 @@ func (engine *Engine) MatchIncomingOrder(order matchingmodel.Order) ([]orderbook
 		return nil, updatedOrder, fmt.Errorf("match order in %s book: %w", order.Symbol, err)
 	}
 	return results, updatedOrder, nil
+}
+
+// CancelOrder removes an active order from the existing book for symbol. It
+// does not create a book when the symbol has not been seen by the engine.
+func (engine *Engine) CancelOrder(symbol, orderID string) (matchingmodel.Order, error) {
+	symbol = normalizeSymbol(symbol)
+	if symbol == "" {
+		return matchingmodel.Order{}, ErrInvalidSymbol
+	}
+
+	engine.mu.Lock()
+	book, exists := engine.books[symbol]
+	engine.mu.Unlock()
+	if !exists {
+		return matchingmodel.Order{}, fmt.Errorf("%w: %s", ErrOrderBookNotFound, symbol)
+	}
+
+	cancelled, err := book.CancelOrder(orderID)
+	if err != nil {
+		return matchingmodel.Order{}, fmt.Errorf("cancel order %s from %s book: %w", orderID, symbol, err)
+	}
+	return cancelled, nil
 }
 
 func normalizeSymbol(symbol string) string {

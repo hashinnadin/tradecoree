@@ -254,6 +254,84 @@ func TestMatchIncomingOrderKeepsSymbolsSeparate(t *testing.T) {
 	}
 }
 
+func TestCancelOrderReturnsCancelledOrder(t *testing.T) {
+	engine := NewEngine()
+	order := validEngineOrder("order-1", "INFY")
+	if err := engine.AddOrderToBook(order); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelled, err := engine.CancelOrder(" infy ", order.ID)
+	if err != nil {
+		t.Fatalf("CancelOrder() error = %v", err)
+	}
+	if cancelled.ID != order.ID || cancelled.Quantity != order.Quantity || cancelled.RemainingQty != order.RemainingQty {
+		t.Fatalf("cancelled order = %+v; want original order details", cancelled)
+	}
+	if _, err := engine.books["INFY"].GetBestBuy(); !errors.Is(err, orderbook.ErrOrderBookEmpty) {
+		t.Fatalf("book after cancellation error = %v; want empty book", err)
+	}
+}
+
+func TestCancelOrderPreservesPartiallyFilledOrderDetails(t *testing.T) {
+	engine := NewEngine()
+	order := validEngineOrder("partial-1", "INFY")
+	order.Quantity, order.RemainingQty = 10, 4
+	if err := engine.AddOrderToBook(order); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelled, err := engine.CancelOrder("INFY", order.ID)
+	if err != nil {
+		t.Fatalf("CancelOrder() error = %v", err)
+	}
+	if cancelled.ID != order.ID || cancelled.Quantity != 10 || cancelled.RemainingQty != 4 {
+		t.Fatalf("cancelled order = %+v; want quantity 10 and remaining 4", cancelled)
+	}
+}
+
+func TestCancelOrderRejectsMissingSymbolWithoutCreatingBook(t *testing.T) {
+	engine := NewEngine()
+	if _, err := engine.CancelOrder("UNKNOWN", "order-1"); !errors.Is(err, ErrOrderBookNotFound) {
+		t.Fatalf("CancelOrder() error = %v; want ErrOrderBookNotFound", err)
+	}
+	if len(engine.books) != 0 {
+		t.Fatal("CancelOrder() created a book for an unknown symbol")
+	}
+}
+
+func TestCancelOrderRejectsMissingOrder(t *testing.T) {
+	engine := NewEngine()
+	if _, err := engine.GetOrCreateOrderBook("INFY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.CancelOrder("INFY", "missing"); !errors.Is(err, orderbook.ErrOrderNotFound) {
+		t.Fatalf("CancelOrder() error = %v; want ErrOrderNotFound", err)
+	}
+}
+
+func TestCancelOrderDoesNotRemoveOrderFromAnotherSymbol(t *testing.T) {
+	engine := NewEngine()
+	infyOrder := validEngineOrder("shared-id", "INFY")
+	tcsOrder := validEngineOrder("shared-id", "TCS")
+	if err := engine.AddOrderToBook(infyOrder); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.AddOrderToBook(tcsOrder); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := engine.CancelOrder("TCS", "shared-id"); err != nil {
+		t.Fatalf("CancelOrder() error = %v", err)
+	}
+	if best, err := engine.books["INFY"].GetBestBuy(); err != nil || best.ID != infyOrder.ID {
+		t.Fatalf("INFY order after TCS cancellation = %+v, err=%v", best, err)
+	}
+	if _, err := engine.books["TCS"].GetBestBuy(); !errors.Is(err, orderbook.ErrOrderBookEmpty) {
+		t.Fatalf("TCS book after cancellation error = %v; want empty book", err)
+	}
+}
+
 func validEngineOrder(id, symbol string) matchingmodel.Order {
 	return matchingmodel.Order{
 		ID: id, Symbol: symbol, Side: matchingmodel.SideBuy,
