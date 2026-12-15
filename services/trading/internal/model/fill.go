@@ -9,13 +9,14 @@ import (
 
 // Fill records an executed quantity and its price for an order.
 type Fill struct {
-	ID          uuid.UUID `gorm:"type:uuid;primaryKey"`
-	ExecutionID string    `gorm:"type:varchar(100);not null;uniqueIndex"`
-	OrderID     uuid.UUID `gorm:"type:uuid;not null;index"`
-	Quantity    int64     `gorm:"not null"`
-	PricePaise  int64     `gorm:"not null"`
-	ExecutedAt  time.Time `gorm:"not null"`
-	CreatedAt   time.Time
+	ID                   uuid.UUID  `gorm:"type:uuid;primaryKey"`
+	ExecutionID          string     `gorm:"type:varchar(100);not null;uniqueIndex"`
+	CanonicalExecutionID *uuid.UUID `gorm:"type:uuid;index"`
+	OrderID              uuid.UUID  `gorm:"type:uuid;not null;index"`
+	Quantity             int64      `gorm:"not null"`
+	PricePaise           int64      `gorm:"not null"`
+	ExecutedAt           time.Time  `gorm:"not null"`
+	CreatedAt            time.Time
 }
 
 func (f *Fill) BeforeCreate(tx *gorm.DB) error {

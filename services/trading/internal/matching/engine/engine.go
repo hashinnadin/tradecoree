@@ -62,6 +62,16 @@ func (engine *Engine) GetOrderBook(symbol string) (*orderbook.OrderBook, error) 
 	return book, nil
 }
 
+// GetSnapshot returns an independent snapshot from the existing book for
+// symbol. It does not create a book when the symbol is unknown.
+func (engine *Engine) GetSnapshot(symbol string) (orderbook.Snapshot, error) {
+	book, err := engine.GetOrderBook(symbol)
+	if err != nil {
+		return orderbook.Snapshot{}, err
+	}
+	return book.GetSnapshot(), nil
+}
+
 // AddOrderToBook validates an order and adds it to the book for its symbol.
 func (engine *Engine) AddOrderToBook(order matchingmodel.Order) error {
 	order.Symbol = normalizeSymbol(order.Symbol)

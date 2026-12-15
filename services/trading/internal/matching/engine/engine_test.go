@@ -131,6 +131,83 @@ func TestGetOrderBookSupportsConcurrentReads(t *testing.T) {
 	wg.Wait()
 }
 
+func TestGetSnapshotReturnsExistingBookSnapshot(t *testing.T) {
+	engine := NewEngine()
+	buy := validEngineOrder("buy-1", "INFY")
+	sell := validEngineOrder("sell-1", "INFY")
+	sell.Side, sell.PricePaise = matchingmodel.SideSell, 1300
+	if err := engine.AddOrderToBook(buy); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.AddOrderToBook(sell); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := engine.GetSnapshot("INFY")
+	if err != nil {
+		t.Fatalf("GetSnapshot() error = %v", err)
+	}
+	if len(snapshot.BuyOrders) != 1 || snapshot.BuyOrders[0].ID != buy.ID {
+		t.Fatalf("BUY snapshot = %+v", snapshot.BuyOrders)
+	}
+	if len(snapshot.SellOrders) != 1 || snapshot.SellOrders[0].ID != sell.ID {
+		t.Fatalf("SELL snapshot = %+v", snapshot.SellOrders)
+	}
+}
+
+func TestGetSnapshotRejectsMissingBookWithoutCreatingIt(t *testing.T) {
+	engine := NewEngine()
+	snapshot, err := engine.GetSnapshot("UNKNOWN")
+	if !errors.Is(err, ErrOrderBookNotFound) {
+		t.Fatalf("GetSnapshot() error = %v; want ErrOrderBookNotFound", err)
+	}
+	if len(snapshot.BuyOrders) != 0 || len(snapshot.SellOrders) != 0 {
+		t.Fatalf("missing book snapshot = %+v; want empty", snapshot)
+	}
+	if len(engine.books) != 0 {
+		t.Fatal("GetSnapshot() created a book for an unknown symbol")
+	}
+}
+
+func TestGetSnapshotNormalizesSymbol(t *testing.T) {
+	engine := NewEngine()
+	order := validEngineOrder("buy-1", "INFY")
+	if err := engine.AddOrderToBook(order); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := engine.GetSnapshot(" infy ")
+	if err != nil {
+		t.Fatalf("GetSnapshot() error = %v", err)
+	}
+	if len(snapshot.BuyOrders) != 1 || snapshot.BuyOrders[0].ID != order.ID {
+		t.Fatalf("normalized symbol snapshot = %+v", snapshot)
+	}
+}
+
+func TestGetSnapshotIsIndependentOfOrderBook(t *testing.T) {
+	engine := NewEngine()
+	order := validEngineOrder("buy-1", "INFY")
+	if err := engine.AddOrderToBook(order); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := engine.GetSnapshot("INFY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.BuyOrders[0].ID = "mutated"
+	snapshot.BuyOrders = append(snapshot.BuyOrders, validEngineOrder("extra", "INFY"))
+
+	actual, err := engine.GetSnapshot("INFY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actual.BuyOrders) != 1 || actual.BuyOrders[0].ID != order.ID {
+		t.Fatalf("book changed through returned snapshot: %+v", actual.BuyOrders)
+	}
+}
+
 func TestAddOrderToBookRoutesAndNormalizesSymbol(t *testing.T) {
 	engine := NewEngine()
 	order := validEngineOrder("order-1", " infy ")
