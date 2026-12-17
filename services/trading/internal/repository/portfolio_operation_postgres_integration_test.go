@@ -77,6 +77,19 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 		t.Fatalf("duplicate request operation count = %d, err %v", opCount, err)
 	}
 
+	failureOrder := create("portfolio-failed-reserve-"+uuid.NewString(), model.TimeInForceGTC, nil)
+	failureClaim, err := operations.ClaimNext(ctx, time.Minute)
+	if err != nil || failureClaim == nil || failureClaim.OrderID != failureOrder.ID {
+		t.Fatalf("claim failed Portfolio reservation = %+v, %v", failureClaim, err)
+	}
+	if err := operations.FailReservation(ctx, failureClaim, "INSUFFICIENT_SHARES", "INSUFFICIENT_SHARES"); err != nil {
+		t.Fatalf("record failed Portfolio reservation: %v", err)
+	}
+	failedOrder, err := orders.GetOrderByID(ctx, failureOrder.ID)
+	if err != nil || failedOrder.Status != model.OrderStatusRejected || failedOrder.AcceptedAt != nil || failedOrder.ReservedQuantity != 0 {
+		t.Fatalf("failed Portfolio reservation activated or reserved shares: %+v, %v", failedOrder, err)
+	}
+
 	cancelRace := create("portfolio-cancel-race-"+uuid.NewString(), model.TimeInForceGTC, nil)
 	cancelClaim, err := operations.ClaimNext(ctx, time.Minute)
 	if err != nil || cancelClaim == nil || cancelClaim.OrderID != cancelRace.ID {
@@ -87,6 +100,9 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	}
 	if err := operations.CompleteReservation(ctx, cancelClaim); err != nil {
 		t.Fatalf("complete late reservation after cancellation: %v", err)
+	}
+	if err := operations.CompleteReservation(ctx, cancelClaim); err != nil {
+		t.Fatalf("idempotent late Portfolio reservation retry: %v", err)
 	}
 	release := model.PortfolioOperation{}
 	if err := db.Where("order_id = ? AND operation_type = ?", cancelRace.ID, model.PortfolioOperationRelease).First(&release).Error; err != nil {
@@ -107,9 +123,12 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	if err := operations.CompleteReservation(ctx, claimed); err != nil {
 		t.Fatalf("complete reservation: %v", err)
 	}
+	if err := operations.CompleteReservation(ctx, claimed); err != nil {
+		t.Fatalf("idempotent duplicate Portfolio completion: %v", err)
+	}
 	stored, err := orders.GetOrderByID(ctx, first.ID)
-	if err != nil || stored.Status != model.OrderStatusReserved || stored.ReservedQuantity != first.Quantity {
-		t.Fatalf("reserved order = %+v, err=%v", stored, err)
+	if err != nil || stored.Status != model.OrderStatusOpen || stored.ReservedQuantity != first.Quantity || stored.AcceptedAt == nil || stored.Version != first.Version+2 {
+		t.Fatalf("activated order = %+v, err=%v", stored, err)
 	}
 	if updated, err := orders.CancelOrderIfVersion(ctx, userID, first.ID, stored.Version); err != nil || !updated {
 		t.Fatalf("cancel reserved order = %t, %v", updated, err)
@@ -179,7 +198,7 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 		t.Fatalf("complete third reservation: %v", err)
 	}
 	thirdStored, err := orders.GetOrderByID(ctx, third.ID)
-	if err != nil || thirdStored.Status != model.OrderStatusReserved {
+	if err != nil || thirdStored.Status != model.OrderStatusOpen || thirdStored.AcceptedAt == nil {
 		t.Fatalf("third order = %+v, %v", thirdStored, err)
 	}
 	if err := db.Model(&model.Order{}).Where("id = ?", third.ID).Update("expire_at", past).Error; err != nil {

@@ -84,6 +84,18 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after Portfolio reservation: %w", err)
 		}
+		var completed model.PortfolioOperation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&completed, "id = ?", operation.ID).Error; err != nil {
+			return fmt.Errorf("load Portfolio reservation operation: %w", err)
+		}
+		if completed.Status == model.PortfolioOperationSucceeded {
+			if completed.OrderID != operation.OrderID || completed.UserID != operation.UserID ||
+				completed.Type != operation.Type || completed.Symbol != operation.Symbol ||
+				completed.Quantity != operation.Quantity || completed.IdempotencyKey != operation.IdempotencyKey {
+				return errors.New("completed Portfolio reservation does not match retry")
+			}
+			return nil
+		}
 		var stored model.PortfolioOperation
 		if err := lockPortfolioOperation(tx, operation, &stored); err != nil {
 			return err
@@ -93,6 +105,9 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 		}
 		switch order.Status {
 		case model.OrderStatusPending:
+			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusReserved); err != nil {
+				return err
+			}
 			var active bool
 			if err := tx.Raw("SELECT expire_at IS NULL OR expire_at > clock_timestamp() FROM orders WHERE id = ?", order.ID).Scan(&active).Error; err != nil {
 				return fmt.Errorf("check order before marking reserved: %w", err)
@@ -106,7 +121,18 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 				if result.RowsAffected != 1 {
 					return errors.New("order changed while completing Portfolio reservation")
 				}
+				order.Status, order.ReservedQuantity = model.OrderStatusReserved, stored.Quantity
+				order.Version++
+				if err := activateReservedOrder(tx, &order); err != nil {
+					return err
+				}
+				if order.Status != model.OrderStatusOpen {
+					return enqueuePortfolioRelease(tx, &order)
+				}
 				return nil
+			}
+			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusExpired); err != nil {
+				return err
 			}
 			result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
 				Updates(map[string]interface{}{"status": model.OrderStatusExpired, "reserved_quantity": stored.Quantity,
@@ -122,6 +148,9 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 			if order.ReservedQuantity != stored.Quantity {
 				return errors.New("stored share reservation does not match Portfolio operation")
 			}
+			if err := activateReservedOrder(tx, &order); err != nil {
+				return err
+			}
 		case model.OrderStatusCancelled, model.OrderStatusExpired, model.OrderStatusRejected:
 			result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
 				Updates(map[string]interface{}{"reserved_quantity": stored.Quantity, "updated_at": gorm.Expr("clock_timestamp()"), "version": gorm.Expr("version + 1")})
@@ -135,7 +164,7 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 		default:
 			return fmt.Errorf("unexpected order status after Portfolio reservation: %s", order.Status)
 		}
-		if order.Status != model.OrderStatusReserved {
+		if order.Status != model.OrderStatusOpen {
 			return enqueuePortfolioRelease(tx, &order)
 		}
 		return nil

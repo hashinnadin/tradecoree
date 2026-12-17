@@ -33,7 +33,8 @@ var (
 	ErrOrderNotExecutable               = errors.New("order is not executable")
 	ErrOrderExpired                     = errors.New("order has expired")
 	ErrWalletReservationRequired        = errors.New("LIMIT BUY orders must be reserved through the Wallet operation worker")
-	ErrLimitBuyActivationNotSupported   = errors.New("LIMIT BUY orders cannot be opened before Matching Engine integration")
+	ErrPortfolioReservationRequired     = errors.New("LIMIT SELL orders must be reserved through the Portfolio operation worker")
+	ErrMarketOrderActivationUnsupported = errors.New("MARKET orders cannot be activated in this phase")
 	ErrExecutionIDConflict              = errors.New("execution ID was already used for different details")
 	ErrExecutionHistoryInconsistent     = errors.New("order fill history is inconsistent")
 	ErrInvalidOrderExpiry               = errors.New("invalid order expiry")
@@ -371,8 +372,15 @@ func (s *OrderService) TransitionOrder(
 	if to == model.OrderStatusReserved && order.Side == model.OrderSideBuy && order.Type == model.OrderTypeLimit {
 		return nil, ErrWalletReservationRequired
 	}
-	if to == model.OrderStatusOpen && order.Side == model.OrderSideBuy && order.Type == model.OrderTypeLimit {
-		return nil, ErrLimitBuyActivationNotSupported
+	if to == model.OrderStatusOpen && order.Type == model.OrderTypeLimit {
+		if order.Side == model.OrderSideBuy && order.ReservedCashPaise <= 0 {
+			return nil, ErrWalletReservationRequired
+		}
+		if order.Side == model.OrderSideSell && order.ReservedQuantity < order.Quantity-order.FilledQuantity {
+			return nil, ErrPortfolioReservationRequired
+		}
+	} else if to == model.OrderStatusOpen {
+		return nil, ErrMarketOrderActivationUnsupported
 	}
 	if to == model.OrderStatusExpired {
 		return nil, ErrInvalidOrderExpiry

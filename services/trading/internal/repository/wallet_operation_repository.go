@@ -104,6 +104,18 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 			First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after wallet reservation: %w", err)
 		}
+		var completed model.WalletOperation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&completed, "id = ?", operation.ID).Error; err != nil {
+			return fmt.Errorf("load wallet reservation operation: %w", err)
+		}
+		if completed.Status == model.WalletOperationSucceeded {
+			if completed.OrderID != operation.OrderID || completed.UserID != operation.UserID ||
+				completed.Type != operation.Type || completed.AmountPaise != operation.AmountPaise ||
+				completed.IdempotencyKey != operation.IdempotencyKey {
+				return errors.New("completed Wallet reservation does not match retry")
+			}
+			return nil
+		}
 		var stored model.WalletOperation
 		if err := lockClaimedOperation(tx, operation, &stored); err != nil {
 			return err
@@ -123,6 +135,9 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 
 		switch order.Status {
 		case model.OrderStatusPending:
+			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusReserved); err != nil {
+				return err
+			}
 			var active bool
 			if err := tx.Raw("SELECT expire_at IS NULL OR expire_at > clock_timestamp() FROM orders WHERE id = ?", order.ID).Scan(&active).Error; err != nil {
 				return fmt.Errorf("check order before marking reserved: %w", err)
@@ -141,17 +156,33 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 				if result.RowsAffected != 1 {
 					return errors.New("order changed while completing wallet reservation")
 				}
+				order.Status = model.OrderStatusReserved
+				order.ReservedCashPaise = stored.AmountPaise
+				order.Version++
+				if err := activateReservedOrder(tx, &order); err != nil {
+					return err
+				}
+				if order.Status != model.OrderStatusOpen {
+					return enqueueReleaseOperation(tx, &order, "expired-reservation-compensation")
+				}
 				return nil
 			}
-			if err := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
+			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusExpired); err != nil {
+				return err
+			}
+			expired := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
 				Updates(map[string]interface{}{
 					"status":              model.OrderStatusExpired,
 					"reserved_cash_paise": stored.AmountPaise,
 					"closed_at":           gorm.Expr("clock_timestamp()"),
 					"updated_at":          gorm.Expr("clock_timestamp()"),
 					"version":             gorm.Expr("version + 1"),
-				}).Error; err != nil {
-				return fmt.Errorf("expire order after late reservation: %w", err)
+				})
+			if expired.Error != nil {
+				return fmt.Errorf("expire order after late reservation: %w", expired.Error)
+			}
+			if expired.RowsAffected != 1 {
+				return errors.New("order changed while expiring after late reservation")
 			}
 			order.Status = model.OrderStatusExpired
 			order.ReservedCashPaise = stored.AmountPaise
@@ -159,6 +190,9 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 		case model.OrderStatusReserved:
 			if order.ReservedCashPaise != stored.AmountPaise {
 				return errors.New("stored reservation amount does not match Wallet operation")
+			}
+			if err := activateReservedOrder(tx, &order); err != nil {
+				return err
 			}
 		case model.OrderStatusCancelled, model.OrderStatusExpired, model.OrderStatusRejected:
 			// Wallet may have committed before a timeout or process crash. Record a
@@ -180,7 +214,7 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 		default:
 			return fmt.Errorf("unexpected order status after wallet reservation: %s", order.Status)
 		}
-		if order.Status != model.OrderStatusReserved {
+		if order.Status != model.OrderStatusOpen {
 			if err := enqueueReleaseOperation(tx, &order, "late-reservation-compensation"); err != nil {
 				return err
 			}

@@ -91,12 +91,54 @@ func TestWalletOperationPostgresClaimAndLateReservationCompensation(t *testing.T
 	if err := db.First(&reserved, "id = ?", firstOrder.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if reserved.Status != model.OrderStatusReserved || reserved.ReservedCashPaise != 1000 || reserved.Version != 2 {
-		t.Fatalf("order after successful reservation = status %s, reserved %d, version %d", reserved.Status, reserved.ReservedCashPaise, reserved.Version)
+	if reserved.Status != model.OrderStatusOpen || reserved.ReservedCashPaise != 1000 || reserved.Version != 3 || reserved.AcceptedAt == nil {
+		t.Fatalf("order after successful reservation = status %s, reserved %d, version %d, accepted_at %v", reserved.Status, reserved.ReservedCashPaise, reserved.Version, reserved.AcceptedAt)
+	}
+	if err := opRepo.CompleteReservation(ctx, winner); err != nil {
+		t.Fatalf("idempotent duplicate completion: %v", err)
+	}
+	var duplicateChecked model.Order
+	if err := db.First(&duplicateChecked, "id = ?", firstOrder.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if duplicateChecked.Status != model.OrderStatusOpen || duplicateChecked.Version != 3 {
+		t.Fatalf("duplicate completion changed activated order: status %s, version %d", duplicateChecked.Status, duplicateChecked.Version)
 	}
 	firstClaim, err := opRepo.ClaimNext(ctx, 30*time.Second)
 	if err != nil || firstClaim != nil {
 		t.Fatalf("second claim of leased operation = %+v, %v; want no operation", firstClaim, err)
+	}
+	cancelledAfterActivation, err := orderRepo.CancelOrderIfVersion(ctx, userID, firstOrder.ID, reserved.Version)
+	if err != nil || !cancelledAfterActivation {
+		t.Fatalf("cancel activated LIMIT BUY = %t, %v", cancelledAfterActivation, err)
+	}
+	releaseClaim, err := opRepo.ClaimNext(ctx, 30*time.Second)
+	if err != nil || releaseClaim == nil || releaseClaim.Type != model.WalletOperationRelease || releaseClaim.OrderID != firstOrder.ID {
+		t.Fatalf("claim release after activated-order cancellation = %+v, %v", releaseClaim, err)
+	}
+	if err := opRepo.CompleteRelease(ctx, releaseClaim); err != nil {
+		t.Fatalf("complete release after activated-order cancellation: %v", err)
+	}
+	if err := db.First(&reserved, "id = ?", firstOrder.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if reserved.Status != model.OrderStatusCancelled || reserved.ReservedCashPaise != 0 {
+		t.Fatalf("order after release following activation = status %s, reserved %d", reserved.Status, reserved.ReservedCashPaise)
+	}
+	failureOrder, _ := makeOrderAndOperation("wallet-failed-reserve-"+uuid.NewString(), 3000)
+	failureClaim, err := opRepo.ClaimNext(ctx, 30*time.Second)
+	if err != nil || failureClaim == nil || failureClaim.OrderID != failureOrder.ID {
+		t.Fatalf("claim failed reservation fixture = %+v, %v", failureClaim, err)
+	}
+	if err := opRepo.FailReservation(ctx, failureClaim, "INSUFFICIENT_FUNDS", "INSUFFICIENT_FUNDS"); err != nil {
+		t.Fatalf("record failed reservation: %v", err)
+	}
+	failedOrder := model.Order{}
+	if err := db.First(&failedOrder, "id = ?", failureOrder.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if failedOrder.Status != model.OrderStatusRejected || failedOrder.AcceptedAt != nil || failedOrder.ReservedCashPaise != 0 {
+		t.Fatalf("failed Wallet reservation activated or reserved funds: %+v", failedOrder)
 	}
 
 	secondOrder, _ := makeOrderAndOperation("wallet-late-reserve-"+uuid.NewString(), 2000)
@@ -110,6 +152,9 @@ func TestWalletOperationPostgresClaimAndLateReservationCompensation(t *testing.T
 	}
 	if err := opRepo.CompleteReservation(ctx, claimedOperation); err != nil {
 		t.Fatalf("complete late successful reservation: %v", err)
+	}
+	if err := opRepo.CompleteReservation(ctx, claimedOperation); err != nil {
+		t.Fatalf("idempotent late-reservation retry: %v", err)
 	}
 	var cancelled model.Order
 	if err := db.First(&cancelled, "id = ?", secondOrder.ID).Error; err != nil {
@@ -125,7 +170,7 @@ func TestWalletOperationPostgresClaimAndLateReservationCompensation(t *testing.T
 	if release.Status != model.WalletOperationPending || release.AmountPaise != 2000 {
 		t.Fatalf("compensating release = %+v", release)
 	}
-	releaseClaim, err := opRepo.ClaimNext(ctx, 30*time.Second)
+	releaseClaim, err = opRepo.ClaimNext(ctx, 30*time.Second)
 	if err != nil || releaseClaim == nil || releaseClaim.Type != model.WalletOperationRelease {
 		t.Fatalf("claim compensating release = %+v, %v", releaseClaim, err)
 	}

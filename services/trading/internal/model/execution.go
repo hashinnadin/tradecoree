@@ -61,7 +61,7 @@ type ExecutionSettlementOperation struct {
 	OrderID        uuid.UUID                 `gorm:"type:uuid;not null;uniqueIndex:uq_execution_settlement_leg,priority:3;index"`
 	UserID         uuid.UUID                 `gorm:"type:uuid;not null;index"`
 	Target         SettlementTarget          `gorm:"type:varchar(12);not null;uniqueIndex:uq_execution_settlement_leg,priority:2;index:idx_execution_settlement_claim,priority:2"`
-	Type           SettlementOperationType   `gorm:"type:varchar(20);not null"`
+	Type           SettlementOperationType   `gorm:"column:operation_type;type:varchar(20);not null"`
 	Symbol         string                    `gorm:"type:varchar(20);not null"`
 	Side           OrderSide                 `gorm:"type:varchar(10);not null"`
 	Quantity       int64                     `gorm:"not null"`

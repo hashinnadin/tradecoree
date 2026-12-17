@@ -1314,6 +1314,9 @@ func TestTransitionOrderAllowsNonExecutionTransitions(t *testing.T) {
 				ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "transition-" + string(transition.from) + string(transition.to),
 				Status: transition.from, Version: 7,
 			}
+			if transition.to == model.OrderStatusOpen {
+				order.Type, order.Side, order.Quantity, order.ReservedCashPaise = model.OrderTypeLimit, model.OrderSideBuy, 1, 1
+			}
 			seedFakeOrder(store, order)
 
 			result, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, transition.to)
@@ -1358,23 +1361,50 @@ func TestTransitionOrderRequiresExecutionForFillStates(t *testing.T) {
 	}
 }
 
-func TestLimitBuyCannotOpenBeforeMatchingIntegration(t *testing.T) {
+func TestLimitBuyCanOpenAfterWalletReservation(t *testing.T) {
 	store := newFakeOrderStore()
 	order := &model.Order{
 		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "limit-buy-not-opened",
 		Side: model.OrderSideBuy, Type: model.OrderTypeLimit,
-		Status: model.OrderStatusReserved, Version: 2,
+		Status: model.OrderStatusReserved, ReservedCashPaise: 1000, Version: 2,
 	}
 	seedFakeOrder(store, order)
-	if _, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusOpen); !errors.Is(err, ErrLimitBuyActivationNotSupported) {
-		t.Fatalf("TransitionOrder() error = %v, want matching integration restriction", err)
+	updated, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusOpen)
+	if err != nil {
+		t.Fatalf("TransitionOrder() error = %v", err)
 	}
 	current, err := store.GetOrderByUserID(context.Background(), order.ID, order.UserID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.Status != model.OrderStatusReserved || current.Version != order.Version {
-		t.Fatalf("rejected activation changed order: %+v", current)
+	if updated.Status != model.OrderStatusOpen || current.Status != model.OrderStatusOpen || current.Version != order.Version+1 || current.AcceptedAt == nil {
+		t.Fatalf("reserved order was not activated: %+v", current)
+	}
+}
+
+func TestLimitOrderCannotOpenWithoutReservation(t *testing.T) {
+	for _, side := range []model.OrderSide{model.OrderSideBuy, model.OrderSideSell} {
+		t.Run(string(side), func(t *testing.T) {
+			store := newFakeOrderStore()
+			order := &model.Order{ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "unreserved-" + string(side),
+				Side: side, Type: model.OrderTypeLimit, Status: model.OrderStatusReserved, Quantity: 2, Version: 1}
+			seedFakeOrder(store, order)
+			_, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusOpen)
+			if (side == model.OrderSideBuy && !errors.Is(err, ErrWalletReservationRequired)) ||
+				(side == model.OrderSideSell && !errors.Is(err, ErrPortfolioReservationRequired)) {
+				t.Fatalf("TransitionOrder() error = %v, want side-specific reservation error", err)
+			}
+		})
+	}
+}
+
+func TestMarketOrderCannotOpen(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "market-not-open",
+		Side: model.OrderSideBuy, Type: model.OrderTypeMarket, Status: model.OrderStatusReserved, Quantity: 2, Version: 1}
+	seedFakeOrder(store, order)
+	if _, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, order.Version, model.OrderStatusOpen); !errors.Is(err, ErrMarketOrderActivationUnsupported) {
+		t.Fatalf("TransitionOrder() error = %v, want market activation rejection", err)
 	}
 }
 
@@ -1393,6 +1423,9 @@ func TestTransitionOrderRejectsExpiredOrderActivation(t *testing.T) {
 				Status: transition.from, Quantity: 3, Version: 1,
 				ExpireAt: timePointer(time.Now().UTC().Add(-time.Second)),
 			}
+			if transition.to == model.OrderStatusOpen {
+				order.Type, order.Side, order.ReservedCashPaise = model.OrderTypeLimit, model.OrderSideBuy, 1
+			}
 			seedFakeOrder(store, order)
 			if _, err := NewOrderService(store).TransitionOrder(
 				context.Background(), order.UserID, order.ID, order.Version, transition.to,
@@ -1410,6 +1443,8 @@ func TestTransitionOrderRejectsInvalidAndTerminalTransitions(t *testing.T) {
 	}{
 		{model.OrderStatusPending, model.OrderStatusFilled},
 		{model.OrderStatusFilled, model.OrderStatusOpen},
+		{model.OrderStatusCancelled, model.OrderStatusOpen},
+		{model.OrderStatusExpired, model.OrderStatusOpen},
 		{model.OrderStatusCancelled, model.OrderStatusPending},
 		{model.OrderStatusRejected, model.OrderStatusFilled},
 	}
