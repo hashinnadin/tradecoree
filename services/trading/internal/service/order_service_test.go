@@ -1408,6 +1408,20 @@ func TestMarketOrderCannotOpen(t *testing.T) {
 	}
 }
 
+func TestTransitionOrderRetryForAlreadyOpenOrderIsIdempotent(t *testing.T) {
+	store := newFakeOrderStore()
+	order := &model.Order{ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: "open-transition-retry",
+		Side: model.OrderSideBuy, Type: model.OrderTypeLimit, Status: model.OrderStatusOpen,
+		Quantity: 2, ReservedCashPaise: 2000, Version: 3}
+	acceptedAt := time.Now().UTC()
+	order.AcceptedAt = &acceptedAt
+	seedFakeOrder(store, order)
+	result, err := NewOrderService(store).TransitionOrder(context.Background(), order.UserID, order.ID, 2, model.OrderStatusOpen)
+	if err != nil || result.Status != model.OrderStatusOpen || result.Version != order.Version {
+		t.Fatalf("retry open transition = %+v, error=%v", result, err)
+	}
+}
+
 func TestTransitionOrderRejectsExpiredOrderActivation(t *testing.T) {
 	for _, transition := range []struct {
 		from model.OrderStatus

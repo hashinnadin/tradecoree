@@ -31,6 +31,9 @@ func activateReservedOrder(tx *gorm.DB, order *model.Order) error {
 	if result.RowsAffected == 1 {
 		order.Status = model.OrderStatusOpen
 		order.Version++
+		if err := createMatchingCommand(tx, order); err != nil {
+			return fmt.Errorf("create matching command during order activation: %w", err)
+		}
 		return nil
 	}
 

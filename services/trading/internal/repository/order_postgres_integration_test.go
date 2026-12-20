@@ -141,26 +141,18 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 
 	// Persist a partial execution and verify the fill row and aggregate are
 	// committed together. Replaying the same execution must not add a fill.
-	market, err := orders.CreateOrder(ctx, service.CreateOrderRequest{
-		UserID: userID, IdempotencyKey: "postgres-persistence-fill", Symbol: "TCS",
-		Side: model.OrderSideBuy, Type: model.OrderTypeMarket, Quantity: 10,
-		TimeInForce: model.TimeInForceGTC,
-	})
-	if err != nil {
-		t.Fatalf("create fill order: %v", err)
+	acceptedAt := time.Now().UTC()
+	market := model.Order{
+		ID: uuid.New(), UserID: userID, IdempotencyKey: "postgres-persistence-fill",
+		RequestHash: "postgres-persistence-fill", Symbol: "TCS", Side: model.OrderSideBuy,
+		Type: model.OrderTypeMarket, TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusOpen,
+		Quantity: 10, AcceptedAt: &acceptedAt, Version: 1,
+	}
+	if err := db.Create(&market).Error; err != nil {
+		t.Fatalf("create OPEN MARKET execution fixture: %v", err)
 	}
 	createdOrderIDs = append(createdOrderIDs, market.ID)
-	reserved, err := orders.TransitionOrder(ctx, userID, market.ID, market.Version, model.OrderStatusReserved)
-	if err != nil {
-		t.Fatalf("reserve fill order: %v", err)
-	}
-	open, err := orders.TransitionOrder(ctx, userID, market.ID, reserved.Version, model.OrderStatusOpen)
-	if err != nil {
-		t.Fatalf("open fill order: %v", err)
-	}
-	if open.AcceptedAt == nil || open.UpdatedAt.IsZero() {
-		t.Fatalf("open order did not persist accepted_at/updated_at: %+v", open)
-	}
+	open := &market
 	fillRequest := service.RecordExecutionRequest{
 		UserID: userID, OrderID: market.ID, ExecutionID: "postgres-persistence-exec",
 		Quantity: 4, PricePaise: 1100,

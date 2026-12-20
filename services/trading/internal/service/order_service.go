@@ -360,6 +360,9 @@ func (s *OrderService) TransitionOrder(
 	if err != nil {
 		return nil, fmt.Errorf("load order for status transition: %w", err)
 	}
+	if to == model.OrderStatusOpen && order.Status == model.OrderStatusOpen {
+		return order, nil
+	}
 	if order.Version != expectedVersion {
 		return nil, ErrOrderTransitionConflict
 	}

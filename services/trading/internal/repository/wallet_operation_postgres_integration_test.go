@@ -24,6 +24,9 @@ func TestWalletOperationPostgresClaimAndLateReservationCompensation(t *testing.T
 			return
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.MatchingCommand{}).Error; err != nil {
+				return err
+			}
 			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.WalletOperation{}).Error; err != nil {
 				return err
 			}

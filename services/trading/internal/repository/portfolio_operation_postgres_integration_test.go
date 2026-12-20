@@ -32,6 +32,9 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 			return
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.MatchingCommand{}).Error; err != nil {
+				return err
+			}
 			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.PortfolioOperation{}).Error; err != nil {
 				return err
 			}
@@ -130,6 +133,14 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	if err != nil || stored.Status != model.OrderStatusOpen || stored.ReservedQuantity != first.Quantity || stored.AcceptedAt == nil || stored.Version != first.Version+2 {
 		t.Fatalf("activated order = %+v, err=%v", stored, err)
 	}
+	var matchingCommand model.MatchingCommand
+	if err := db.Where("order_id = ?", first.ID).First(&matchingCommand).Error; err != nil || matchingCommand.Status != model.MatchingCommandPending || matchingCommand.Symbol != first.Symbol {
+		t.Fatalf("SELL matching command = %+v, err=%v", matchingCommand, err)
+	}
+	var matchingCommandCount int64
+	if err := db.Model(&model.MatchingCommand{}).Where("order_id = ?", first.ID).Count(&matchingCommandCount).Error; err != nil || matchingCommandCount != 1 {
+		t.Fatalf("SELL matching command count after duplicate completion = %d, err=%v", matchingCommandCount, err)
+	}
 	if updated, err := orders.CancelOrderIfVersion(ctx, userID, first.ID, stored.Version); err != nil || !updated {
 		t.Fatalf("cancel reserved order = %t, %v", updated, err)
 	}
@@ -200,6 +211,9 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	thirdStored, err := orders.GetOrderByID(ctx, third.ID)
 	if err != nil || thirdStored.Status != model.OrderStatusOpen || thirdStored.AcceptedAt == nil {
 		t.Fatalf("third order = %+v, %v", thirdStored, err)
+	}
+	if err := db.Where("order_id = ?", third.ID).First(&matchingCommand).Error; err != nil || matchingCommand.Status != model.MatchingCommandPending {
+		t.Fatalf("expired-later SELL matching command = %+v, err=%v", matchingCommand, err)
 	}
 	if err := db.Model(&model.Order{}).Where("id = ?", third.ID).Update("expire_at", past).Error; err != nil {
 		t.Fatalf("expire reserved fixture: %v", err)

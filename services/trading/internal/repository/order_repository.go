@@ -659,6 +659,13 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 		if result.RowsAffected != 1 {
 			return nil
 		}
+		if to == model.OrderStatusOpen {
+			order.Status = model.OrderStatusOpen
+			order.Version++
+			if err := createMatchingCommand(tx, &order); err != nil {
+				return fmt.Errorf("create matching command during order transition: %w", err)
+			}
+		}
 		if model.IsTerminalOrderStatus(to) && order.ReservedCashPaise > 0 {
 			if err := enqueueReleaseOperation(tx, &order, string(to)); err != nil {
 				return err
