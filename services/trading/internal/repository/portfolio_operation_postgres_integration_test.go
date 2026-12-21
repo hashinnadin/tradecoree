@@ -212,8 +212,9 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	if err != nil || thirdStored.Status != model.OrderStatusOpen || thirdStored.AcceptedAt == nil {
 		t.Fatalf("third order = %+v, %v", thirdStored, err)
 	}
-	if err := db.Where("order_id = ?", third.ID).First(&matchingCommand).Error; err != nil || matchingCommand.Status != model.MatchingCommandPending {
-		t.Fatalf("expired-later SELL matching command = %+v, err=%v", matchingCommand, err)
+	thirdMatchingCommand := model.MatchingCommand{}
+	if err := db.Where("order_id = ?", third.ID).First(&thirdMatchingCommand).Error; err != nil || thirdMatchingCommand.OrderID != third.ID || thirdMatchingCommand.Status != model.MatchingCommandPending {
+		t.Fatalf("expired-later SELL matching command = %+v, err=%v", thirdMatchingCommand, err)
 	}
 	if err := db.Model(&model.Order{}).Where("id = ?", third.ID).Update("expire_at", past).Error; err != nil {
 		t.Fatalf("expire reserved fixture: %v", err)

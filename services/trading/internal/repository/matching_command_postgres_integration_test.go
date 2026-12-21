@@ -145,6 +145,7 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 	commandRepo := repository.NewMatchingCommandRepository(db)
 	ctx := context.Background()
 	const commandCount = 8
+	cleanupPreviousMatchingCommandClaimFixtures(t, db)
 	orderIDs := make([]uuid.UUID, 0, commandCount+1)
 	t.Cleanup(func() {
 		if len(orderIDs) == 0 {
@@ -160,8 +161,10 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 		}
 	})
 
+	expectedCommandIDs := make(map[uuid.UUID]struct{}, commandCount)
 	for i := 0; i < commandCount; i++ {
-		createMatchingCommandFixture(t, db, &orderIDs, "claim")
+		commandID := createMatchingCommandFixture(t, db, &orderIDs, "claim")
+		expectedCommandIDs[commandID] = struct{}{}
 	}
 	var wait sync.WaitGroup
 	claimedIDs := make(chan uuid.UUID, commandCount)
@@ -190,6 +193,9 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 	}
 	uniqueClaims := make(map[uuid.UUID]struct{}, commandCount)
 	for id := range claimedIDs {
+		if _, belongsToFixture := expectedCommandIDs[id]; !belongsToFixture {
+			t.Errorf("ClaimNext returned command %s outside this test's fixtures", id)
+		}
 		uniqueClaims[id] = struct{}{}
 	}
 	if len(uniqueClaims) != commandCount {
@@ -199,17 +205,17 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 		t.Fatalf("claim after all commands leased = %+v, error=%v", command, err)
 	}
 
-	staleFixtureID := createMatchingCommandFixture(t, db, &orderIDs, "stale")
+	staleFixtureCommandID := createMatchingCommandFixture(t, db, &orderIDs, "stale")
 	oldClaim, err := commandRepo.ClaimNext(ctx, time.Minute)
-	if err != nil || oldClaim == nil || oldClaim.ID != staleFixtureID {
+	if err != nil || oldClaim == nil || oldClaim.ID != staleFixtureCommandID {
 		t.Fatalf("first stale-token claim = %+v, error=%v", oldClaim, err)
 	}
 	if err := db.Model(&model.MatchingCommand{}).Where("id = ?", oldClaim.ID).
-		Update("locked_until", time.Now().UTC().Add(-time.Second)).Error; err != nil {
+		Update("locked_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
 		t.Fatalf("expire command lease: %v", err)
 	}
 	newClaim, err := commandRepo.ClaimNext(ctx, time.Minute)
-	if err != nil || newClaim == nil || newClaim.ID != staleFixtureID || newClaim.Attempts != oldClaim.Attempts+1 {
+	if err != nil || newClaim == nil || newClaim.ID != oldClaim.ID || newClaim.OrderID != oldClaim.OrderID || newClaim.Attempts != oldClaim.Attempts+1 {
 		t.Fatalf("reclaim expired lease = %+v, error=%v", newClaim, err)
 	}
 	if err := commandRepo.Complete(ctx, oldClaim); !errors.Is(err, repository.ErrMatchingCommandClaimLost) {
@@ -230,9 +236,10 @@ func createMatchingCommandFixture(t *testing.T, db *gorm.DB, orderIDs *[]uuid.UU
 	t.Helper()
 	orderID, userID := uuid.New(), uuid.New()
 	price := int64(100)
+	fixtureTime := time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
 	acceptedAt := time.Now().UTC()
 	order := model.Order{
-		ID: orderID, UserID: userID, IdempotencyKey: key + "-" + uuid.NewString(),
+		ID: orderID, UserID: userID, IdempotencyKey: "matching-command-claim-fixture-" + key + "-" + uuid.NewString(),
 		RequestHash: "matching-command-claim-test", Symbol: "INFY", Side: model.OrderSideBuy,
 		Type: model.OrderTypeLimit, TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusOpen,
 		Quantity: 1, LimitPricePaise: &price, ReservedCashPaise: 100, AcceptedAt: &acceptedAt, Version: 3,
@@ -240,10 +247,27 @@ func createMatchingCommandFixture(t *testing.T, db *gorm.DB, orderIDs *[]uuid.UU
 	if err := db.Create(&order).Error; err != nil {
 		t.Fatalf("create matching command order fixture: %v", err)
 	}
-	command := model.MatchingCommand{ID: uuid.New(), OrderID: orderID, Symbol: order.Symbol, Status: model.MatchingCommandPending}
+	command := model.MatchingCommand{
+		ID: uuid.New(), OrderID: orderID, Symbol: order.Symbol, Status: model.MatchingCommandPending,
+		AvailableAt: fixtureTime, CreatedAt: fixtureTime, UpdatedAt: fixtureTime,
+	}
 	if err := db.Create(&command).Error; err != nil {
 		t.Fatalf("create matching command fixture: %v", err)
 	}
 	*orderIDs = append(*orderIDs, orderID)
-	return orderID
+	return command.ID
+}
+
+func cleanupPreviousMatchingCommandClaimFixtures(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	const prefix = "matching-command-claim-fixture-%"
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`DELETE FROM matching_commands
+			WHERE order_id IN (SELECT id FROM orders WHERE idempotency_key LIKE ?)`, prefix).Error; err != nil {
+			return err
+		}
+		return tx.Where("idempotency_key LIKE ?", prefix).Delete(&model.Order{}).Error
+	}); err != nil {
+		t.Fatalf("clean previous matching command claim fixtures: %v", err)
+	}
 }
