@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
@@ -64,7 +65,11 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 	if err := db.Where("order_id = ?", order.ID).First(&storedCommand).Error; err != nil {
 		t.Fatalf("load matching command committed with OPEN order: %v", err)
 	}
-	if storedCommand.Status != model.MatchingCommandPending || storedCommand.Symbol != order.Symbol {
+	wantPartitionID, err := partition.NewDefaultMapper().PartitionID(order.Symbol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedCommand.Status != model.MatchingCommandPending || storedCommand.Symbol != order.Symbol || storedCommand.PartitionID != wantPartitionID {
 		t.Fatalf("matching command after activation = %+v", storedCommand)
 	}
 
@@ -75,7 +80,7 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 	if err := db.Model(&model.MatchingCommand{}).Where("order_id = ?", order.ID).Count(&commandCount).Error; err != nil || commandCount != 1 {
 		t.Fatalf("matching commands after retry = %d, error=%v", commandCount, err)
 	}
-	duplicate := model.MatchingCommand{ID: uuid.New(), OrderID: order.ID, Symbol: order.Symbol, Status: model.MatchingCommandPending}
+	duplicate := model.MatchingCommand{ID: uuid.New(), OrderID: order.ID, Symbol: order.Symbol, PartitionID: wantPartitionID, Status: model.MatchingCommandPending}
 	if err := db.Create(&duplicate).Error; err == nil {
 		t.Fatal("duplicate command for an order unexpectedly inserted")
 	}
@@ -97,7 +102,11 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 		t.Fatalf("create rollback fixture: %v", err)
 	}
 	orderIDs = append(orderIDs, rollbackOrder.ID)
-	conflict := model.MatchingCommand{ID: uuid.New(), OrderID: rollbackOrder.ID, Symbol: rollbackOrder.Symbol, Status: model.MatchingCommandPending}
+	rollbackPartitionID, err := partition.NewDefaultMapper().PartitionID(rollbackOrder.Symbol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflict := model.MatchingCommand{ID: uuid.New(), OrderID: rollbackOrder.ID, Symbol: rollbackOrder.Symbol, PartitionID: rollbackPartitionID, Status: model.MatchingCommandPending}
 	if err := db.Create(&conflict).Error; err != nil {
 		t.Fatalf("create command conflict fixture: %v", err)
 	}
@@ -137,6 +146,13 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 	var transitionCommand model.MatchingCommand
 	if err := db.Where("order_id = ?", reservedOrder.ID).First(&transitionCommand).Error; err != nil {
 		t.Fatalf("load command from versioned activation path: %v", err)
+	}
+	wantTransitionPartitionID, err := partition.NewDefaultMapper().PartitionID(reservedOrder.Symbol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transitionCommand.PartitionID != wantTransitionPartitionID {
+		t.Fatalf("transition command partition ID = %d, want %d", transitionCommand.PartitionID, wantTransitionPartitionID)
 	}
 }
 
@@ -248,7 +264,15 @@ func createMatchingCommandFixture(t *testing.T, db *gorm.DB, orderIDs *[]uuid.UU
 		t.Fatalf("create matching command order fixture: %v", err)
 	}
 	command := model.MatchingCommand{
-		ID: uuid.New(), OrderID: orderID, Symbol: order.Symbol, Status: model.MatchingCommandPending,
+		ID: uuid.New(), OrderID: orderID, Symbol: order.Symbol,
+		PartitionID: func() int {
+			id, err := partition.NewDefaultMapper().PartitionID(order.Symbol)
+			if err != nil {
+				t.Fatalf("map matching command fixture symbol: %v", err)
+			}
+			return id
+		}(),
+		Status:      model.MatchingCommandPending,
 		AvailableAt: fixtureTime, CreatedAt: fixtureTime, UpdatedAt: fixtureTime,
 	}
 	if err := db.Create(&command).Error; err != nil {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
@@ -137,6 +138,13 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	if err := db.Where("order_id = ?", first.ID).First(&matchingCommand).Error; err != nil || matchingCommand.Status != model.MatchingCommandPending || matchingCommand.Symbol != first.Symbol {
 		t.Fatalf("SELL matching command = %+v, err=%v", matchingCommand, err)
 	}
+	wantPartitionID, err := partition.NewDefaultMapper().PartitionID(first.Symbol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matchingCommand.PartitionID != wantPartitionID {
+		t.Fatalf("SELL matching command partition ID = %d, want %d", matchingCommand.PartitionID, wantPartitionID)
+	}
 	var matchingCommandCount int64
 	if err := db.Model(&model.MatchingCommand{}).Where("order_id = ?", first.ID).Count(&matchingCommandCount).Error; err != nil || matchingCommandCount != 1 {
 		t.Fatalf("SELL matching command count after duplicate completion = %d, err=%v", matchingCommandCount, err)
@@ -215,6 +223,13 @@ func TestPortfolioOperationPostgresReservationCancellationExpiryAndLateSuccess(t
 	thirdMatchingCommand := model.MatchingCommand{}
 	if err := db.Where("order_id = ?", third.ID).First(&thirdMatchingCommand).Error; err != nil || thirdMatchingCommand.OrderID != third.ID || thirdMatchingCommand.Status != model.MatchingCommandPending {
 		t.Fatalf("expired-later SELL matching command = %+v, err=%v", thirdMatchingCommand, err)
+	}
+	thirdPartitionID, err := partition.NewDefaultMapper().PartitionID(third.Symbol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if thirdMatchingCommand.PartitionID != thirdPartitionID {
+		t.Fatalf("third SELL matching command partition ID = %d, want %d", thirdMatchingCommand.PartitionID, thirdPartitionID)
 	}
 	if err := db.Model(&model.Order{}).Where("id = ?", third.ID).Update("expire_at", past).Error; err != nil {
 		t.Fatalf("expire reserved fixture: %v", err)

@@ -23,6 +23,7 @@ type MatchingCommand struct {
 	ID            uuid.UUID             `gorm:"type:uuid;primaryKey"`
 	OrderID       uuid.UUID             `gorm:"type:uuid;not null;uniqueIndex:uq_matching_commands_order"`
 	Symbol        string                `gorm:"type:varchar(20);not null"`
+	PartitionID   int                   `gorm:"column:partition_id;type:integer;not null"`
 	Status        MatchingCommandStatus `gorm:"type:varchar(24);not null;default:PENDING"`
 	Attempts      int                   `gorm:"not null;default:0"`
 	AvailableAt   time.Time             `gorm:"type:timestamptz;not null;default:clock_timestamp()"`

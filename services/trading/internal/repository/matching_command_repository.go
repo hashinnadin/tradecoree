@@ -8,12 +8,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
 var ErrMatchingCommandClaimLost = errors.New("matching command claim was lost")
+
+var matchingCommandPartitionMapper = partition.NewDefaultMapper()
 
 type MatchingCommandRepository struct{ db *gorm.DB }
 
@@ -178,10 +181,16 @@ func createMatchingCommand(tx *gorm.DB, order *model.Order) error {
 		return errors.New("matching command order side must be BUY or SELL")
 	}
 
+	partitionID, err := matchingCommandPartitionMapper.PartitionID(order.Symbol)
+	if err != nil {
+		return fmt.Errorf("map order symbol to matching partition: %w", err)
+	}
+
 	return tx.Create(&model.MatchingCommand{
-		ID:      uuid.New(),
-		OrderID: order.ID,
-		Symbol:  order.Symbol,
-		Status:  model.MatchingCommandPending,
+		ID:          uuid.New(),
+		OrderID:     order.ID,
+		Symbol:      order.Symbol,
+		PartitionID: partitionID,
+		Status:      model.MatchingCommandPending,
 	}).Error
 }
