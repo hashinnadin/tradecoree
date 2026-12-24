@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -14,6 +15,8 @@ import (
 )
 
 var ErrCanonicalExecutionConflict = errors.New("canonical execution ID was already used for different details")
+var ErrExecutionPartitionOwnershipLost = errors.New("execution partition ownership claim is lost or stale")
+var ErrExecutionPartitionMismatch = errors.New("execution partition does not match symbol")
 
 type MatchOrderUpdater func(
 	buyOrder *model.Order,
@@ -35,6 +38,7 @@ type RecordedMatch struct {
 func (r *OrderRepository) RecordMatch(
 	ctx context.Context,
 	event *model.ExecutionEvent,
+	claim model.ExecutionPartitionClaim,
 	updateOrders MatchOrderUpdater,
 ) (*RecordedMatch, error) {
 	if event == nil || event.ID == uuid.Nil || event.BuyOrderID == uuid.Nil || event.SellOrderID == uuid.Nil ||
@@ -42,9 +46,34 @@ func (r *OrderRepository) RecordMatch(
 		event.PricePaise <= 0 || event.NotionalPaise <= 0 || updateOrders == nil {
 		return nil, errors.New("valid canonical execution and order updater are required")
 	}
+	if claim.PartitionID < 0 || claim.OwnerID == "" || claim.FencingToken <= 0 {
+		return nil, ErrExecutionPartitionOwnershipLost
+	}
+	mapper := r.partitionMapper
+	if mapper == nil {
+		mapper = partition.NewDefaultMapper()
+	}
+	expectedPartition, err := mapper.PartitionID(event.Symbol)
+	if err != nil || expectedPartition != claim.PartitionID {
+		return nil, ErrExecutionPartitionMismatch
+	}
 
 	var recorded *RecordedMatch
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Hold the ownership row lock through commit. Lease takeover uses an
+		// update of this same row, so it cannot race past this authorization.
+		var ownership model.PartitionOwnership
+		ownershipErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where(`partition_id = ? AND owner_id = ? AND fencing_token = ?
+				AND lease_until > clock_timestamp()`, claim.PartitionID, claim.OwnerID, claim.FencingToken).
+			First(&ownership).Error
+		if errors.Is(ownershipErr, gorm.ErrRecordNotFound) {
+			return ErrExecutionPartitionOwnershipLost
+		}
+		if ownershipErr != nil {
+			return fmt.Errorf("lock execution partition ownership: %w", ownershipErr)
+		}
+
 		var existing model.ExecutionEvent
 		err := tx.First(&existing, "id = ?", event.ID).Error
 		if err == nil {

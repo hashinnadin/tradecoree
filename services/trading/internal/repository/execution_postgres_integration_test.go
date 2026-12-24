@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
@@ -25,15 +27,17 @@ func TestRecordMatchPostgresAtomicAndIdempotent(t *testing.T) {
 
 	repo := repository.NewOrderRepository(db)
 	executions := service.NewExecutionService(repo)
+	symbol, claim := createExecutionPartitionClaim(t, db)
 	userID := uuid.New()
 	buy, sell := newExecutionTestOrders(userID, 10)
+	buy.Symbol, sell.Symbol = symbol, symbol
 	if err := db.Create(&[]model.Order{buy, sell}).Error; err != nil {
 		t.Fatalf("create execution order fixtures: %v", err)
 	}
 	cleanupExecutionFixtures(t, db, []uuid.UUID{buy.ID, sell.ID})
 
 	firstRequest := service.RecordMatchRequest{
-		ExecutionID: uuid.New(), Symbol: "INFY", BuyOrderID: buy.ID, SellOrderID: sell.ID,
+		ExecutionID: uuid.New(), Symbol: symbol, PartitionClaim: claim, BuyOrderID: buy.ID, SellOrderID: sell.ID,
 		Quantity: 4, PricePaise: 1000,
 	}
 	first, err := executions.RecordMatch(ctx, firstRequest)
@@ -51,7 +55,7 @@ func TestRecordMatchPostgresAtomicAndIdempotent(t *testing.T) {
 	}
 
 	secondRequest := service.RecordMatchRequest{
-		ExecutionID: uuid.New(), Symbol: "INFY", BuyOrderID: buy.ID, SellOrderID: sell.ID,
+		ExecutionID: uuid.New(), Symbol: symbol, PartitionClaim: claim, BuyOrderID: buy.ID, SellOrderID: sell.ID,
 		Quantity: 6, PricePaise: 1100,
 	}
 	second, err := executions.RecordMatch(ctx, secondRequest)
@@ -86,6 +90,8 @@ func TestRecordMatchPostgresConcurrentAttemptsCannotOverfill(t *testing.T) {
 	defer cancel()
 
 	buy, sell := newExecutionTestOrders(uuid.New(), 10)
+	symbol, claim := createExecutionPartitionClaim(t, db)
+	buy.Symbol, sell.Symbol = symbol, symbol
 	if err := db.Create(&[]model.Order{buy, sell}).Error; err != nil {
 		t.Fatalf("create concurrent execution fixtures: %v", err)
 	}
@@ -101,7 +107,7 @@ func TestRecordMatchPostgresConcurrentAttemptsCannotOverfill(t *testing.T) {
 			defer wg.Done()
 			<-start
 			_, err := executions.RecordMatch(ctx, service.RecordMatchRequest{
-				ExecutionID: uuid.New(), Symbol: "INFY", BuyOrderID: buy.ID, SellOrderID: sell.ID,
+				ExecutionID: uuid.New(), Symbol: symbol, PartitionClaim: claim, BuyOrderID: buy.ID, SellOrderID: sell.ID,
 				Quantity: 6, PricePaise: 1000,
 			})
 			results <- err
@@ -131,6 +137,285 @@ func TestRecordMatchPostgresConcurrentAttemptsCannotOverfill(t *testing.T) {
 	if storedBuy.FilledQuantity != 6 || storedSell.FilledQuantity != 6 {
 		t.Fatalf("concurrent fills overfilled or diverged: BUY=%d SELL=%d", storedBuy.FilledQuantity, storedSell.FilledQuantity)
 	}
+}
+
+func TestRecordMatchPostgresPartitionFenceRejectsInvalidClaimsWithoutWrites(t *testing.T) {
+	db := openTradingExecutionTestDB(t)
+	ctx := context.Background()
+	repo := repository.NewOrderRepository(db)
+	executions := service.NewExecutionService(repo)
+
+	for _, testCase := range []struct {
+		name   string
+		mutate func(*testing.T, model.ExecutionPartitionClaim) model.ExecutionPartitionClaim
+		want   error
+	}{
+		{
+			name: "wrong owner",
+			mutate: func(_ *testing.T, claim model.ExecutionPartitionClaim) model.ExecutionPartitionClaim {
+				claim.OwnerID = "another-owner"
+				return claim
+			},
+			want: repository.ErrExecutionPartitionOwnershipLost,
+		},
+		{
+			name: "wrong token",
+			mutate: func(_ *testing.T, claim model.ExecutionPartitionClaim) model.ExecutionPartitionClaim {
+				claim.FencingToken++
+				return claim
+			},
+			want: repository.ErrExecutionPartitionOwnershipLost,
+		},
+		{
+			name: "wrong partition for symbol",
+			mutate: func(_ *testing.T, claim model.ExecutionPartitionClaim) model.ExecutionPartitionClaim {
+				claim.PartitionID = (claim.PartitionID + 1) % partition.DefaultPartitionCount
+				return claim
+			},
+			want: repository.ErrExecutionPartitionMismatch,
+		},
+		{
+			name: "missing ownership row",
+			mutate: func(t *testing.T, claim model.ExecutionPartitionClaim) model.ExecutionPartitionClaim {
+				if err := db.Where("partition_id = ?", claim.PartitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+					t.Fatalf("delete ownership fixture: %v", err)
+				}
+				return claim
+			},
+			want: repository.ErrExecutionPartitionOwnershipLost,
+		},
+		{
+			name: "expired lease",
+			mutate: func(t *testing.T, claim model.ExecutionPartitionClaim) model.ExecutionPartitionClaim {
+				if err := db.Model(&model.PartitionOwnership{}).Where("partition_id = ?", claim.PartitionID).
+					Update("lease_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
+					t.Fatalf("expire ownership fixture: %v", err)
+				}
+				return claim
+			},
+			want: repository.ErrExecutionPartitionOwnershipLost,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			symbol, claim := createExecutionPartitionClaim(t, db)
+			buy, sell := newExecutionTestOrders(uuid.New(), 5)
+			buy.Symbol, sell.Symbol = symbol, symbol
+			if err := db.Create(&[]model.Order{buy, sell}).Error; err != nil {
+				t.Fatalf("create order fixtures: %v", err)
+			}
+			cleanupExecutionFixtures(t, db, []uuid.UUID{buy.ID, sell.ID})
+			claim = testCase.mutate(t, claim)
+			request := service.RecordMatchRequest{
+				ExecutionID: uuid.New(), Symbol: symbol, PartitionClaim: claim,
+				BuyOrderID: buy.ID, SellOrderID: sell.ID, Quantity: 1, PricePaise: 1000,
+			}
+			if _, err := executions.RecordMatch(ctx, request); !errors.Is(err, testCase.want) {
+				t.Fatalf("RecordMatch error = %v, want %v", err, testCase.want)
+			}
+			assertNoExecutionWrites(t, db, request)
+		})
+	}
+}
+
+func TestRecordMatchPostgresFenceTakeoverAndIdempotentRetry(t *testing.T) {
+	db := openTradingExecutionTestDB(t)
+	ctx := context.Background()
+	repo := repository.NewOrderRepository(db)
+	executions := service.NewExecutionService(repo)
+	symbol, oldClaim := createExecutionPartitionClaim(t, db)
+	buy, sell := newExecutionTestOrders(uuid.New(), 5)
+	buy.Symbol, sell.Symbol = symbol, symbol
+	if err := db.Create(&[]model.Order{buy, sell}).Error; err != nil {
+		t.Fatalf("create order fixtures: %v", err)
+	}
+	cleanupExecutionFixtures(t, db, []uuid.UUID{buy.ID, sell.ID})
+
+	request := service.RecordMatchRequest{
+		ExecutionID: uuid.New(), Symbol: symbol, PartitionClaim: oldClaim,
+		BuyOrderID: buy.ID, SellOrderID: sell.ID, Quantity: 1, PricePaise: 1000,
+	}
+	first, err := executions.RecordMatch(ctx, request)
+	if err != nil || !first.Created {
+		t.Fatalf("first execution = %+v, error=%v", first, err)
+	}
+	if replay, err := executions.RecordMatch(ctx, request); err != nil || replay.Created {
+		t.Fatalf("valid idempotent retry = %+v, error=%v", replay, err)
+	}
+	assertExecutionWriteCounts(t, db, request, 1, 2, 4)
+
+	if err := db.Model(&model.PartitionOwnership{}).Where("partition_id = ?", oldClaim.PartitionID).
+		Update("lease_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
+		t.Fatalf("expire old ownership: %v", err)
+	}
+	newOwner := "execution-new-owner-" + uuid.NewString()
+	newOwnership, err := repository.NewPartitionOwnershipRepository(db).
+		AcquirePartition(ctx, oldClaim.PartitionID, newOwner, time.Minute)
+	if err != nil {
+		t.Fatalf("take over expired partition: %v", err)
+	}
+	newClaim := model.ExecutionPartitionClaim{
+		PartitionID: oldClaim.PartitionID, OwnerID: newOwner, FencingToken: newOwnership.FencingToken,
+	}
+	if newClaim.FencingToken != oldClaim.FencingToken+1 {
+		t.Fatalf("new fencing token = %d, want %d", newClaim.FencingToken, oldClaim.FencingToken+1)
+	}
+
+	if _, err := executions.RecordMatch(ctx, request); !errors.Is(err, repository.ErrExecutionPartitionOwnershipLost) {
+		t.Fatalf("stale idempotent retry error = %v, want lost ownership", err)
+	}
+	assertExecutionWriteCounts(t, db, request, 1, 2, 4)
+
+	request.PartitionClaim = newClaim
+	if replay, err := executions.RecordMatch(ctx, request); err != nil || replay.Created {
+		t.Fatalf("new owner idempotent retry = %+v, error=%v", replay, err)
+	}
+	assertExecutionWriteCounts(t, db, request, 1, 2, 4)
+}
+
+func TestRecordMatchPostgresPartitionFenceSerializesLeaseTakeover(t *testing.T) {
+	db := openTradingExecutionTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	symbol, claim := createExecutionPartitionClaimWithLease(t, db, 2*time.Second)
+	buy, sell := newExecutionTestOrders(uuid.New(), 5)
+	buy.Symbol, sell.Symbol = symbol, symbol
+	if err := db.Create(&[]model.Order{buy, sell}).Error; err != nil {
+		t.Fatalf("create order fixtures: %v", err)
+	}
+	cleanupExecutionFixtures(t, db, []uuid.UUID{buy.ID, sell.ID})
+
+	event := &model.ExecutionEvent{
+		ID: uuid.New(), Symbol: symbol, BuyOrderID: buy.ID, SellOrderID: sell.ID,
+		Quantity: 1, PricePaise: 1000, NotionalPaise: 1000,
+	}
+	repo := repository.NewOrderRepository(db)
+	updaterEntered := make(chan struct{})
+	continueUpdate := make(chan struct{})
+	recordResult := make(chan error, 1)
+	go func() {
+		_, err := repo.RecordMatch(ctx, event, claim, func(
+			buyOrder, sellOrder *model.Order,
+			_ []model.Fill,
+			_ []model.Fill,
+			_ time.Time,
+		) error {
+			close(updaterEntered)
+			<-continueUpdate
+			for _, order := range []*model.Order{buyOrder, sellOrder} {
+				order.FilledQuantity++
+				average := int64(1000)
+				order.AverageFillPricePaise = &average
+				order.Status = model.OrderStatusPartiallyFilled
+			}
+			return nil
+		})
+		recordResult <- err
+	}()
+	select {
+	case <-updaterEntered:
+	case <-ctx.Done():
+		t.Fatal("execution did not reach updater while holding ownership row lock")
+	}
+
+	time.Sleep(2100 * time.Millisecond)
+	takeoverResult := make(chan error, 1)
+	newOwner := "execution-takeover-" + uuid.NewString()
+	go func() {
+		_, err := repository.NewPartitionOwnershipRepository(db).
+			AcquirePartition(ctx, claim.PartitionID, newOwner, time.Minute)
+		takeoverResult <- err
+	}()
+	select {
+	case err := <-takeoverResult:
+		t.Fatalf("takeover passed the execution ownership row lock, error=%v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	close(continueUpdate)
+	if err := <-recordResult; err != nil {
+		t.Fatalf("execution with initially valid claim: %v", err)
+	}
+	if err := <-takeoverResult; err != nil {
+		t.Fatalf("takeover after execution commit: %v", err)
+	}
+	var current model.PartitionOwnership
+	if err := db.First(&current, "partition_id = ?", claim.PartitionID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if current.OwnerID == nil || *current.OwnerID != newOwner || current.FencingToken != claim.FencingToken+1 {
+		t.Fatalf("ownership after serialized takeover = %+v", current)
+	}
+}
+
+func assertNoExecutionWrites(t *testing.T, db *gorm.DB, request service.RecordMatchRequest) {
+	t.Helper()
+	assertExecutionWriteCounts(t, db, request, 0, 0, 0)
+	var buy, sell model.Order
+	if err := db.First(&buy, "id = ?", request.BuyOrderID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&sell, "id = ?", request.SellOrderID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if buy.FilledQuantity != 0 || sell.FilledQuantity != 0 {
+		t.Fatalf("orders changed after rejected execution: BUY=%d SELL=%d", buy.FilledQuantity, sell.FilledQuantity)
+	}
+}
+
+func assertExecutionWriteCounts(t *testing.T, db *gorm.DB, request service.RecordMatchRequest, events, fills, settlements int64) {
+	t.Helper()
+	var eventCount, fillCount, settlementCount int64
+	if err := db.Model(&model.ExecutionEvent{}).Where("id = ?", request.ExecutionID).Count(&eventCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Fill{}).Where("canonical_execution_id = ?", request.ExecutionID).Count(&fillCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.ExecutionSettlementOperation{}).Where("execution_id = ?", request.ExecutionID).Count(&settlementCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if eventCount != events || fillCount != fills || settlementCount != settlements {
+		t.Fatalf("execution writes events=%d fills=%d settlements=%d, want %d/%d/%d",
+			eventCount, fillCount, settlementCount, events, fills, settlements)
+	}
+}
+
+func createExecutionPartitionClaim(t *testing.T, db *gorm.DB) (string, model.ExecutionPartitionClaim) {
+	return createExecutionPartitionClaimWithLease(t, db, time.Minute)
+}
+
+func createExecutionPartitionClaimWithLease(
+	t *testing.T,
+	db *gorm.DB,
+	lease time.Duration,
+) (string, model.ExecutionPartitionClaim) {
+	t.Helper()
+	mapper := partition.NewDefaultMapper()
+	partitionRepo := repository.NewPartitionOwnershipRepository(db)
+	for attempt := 0; attempt < 256; attempt++ {
+		symbol := "TEST" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", ""))[:12]
+		partitionID, err := mapper.PartitionID(symbol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownerID := "execution-test-" + uuid.NewString()
+		ownership, err := partitionRepo.AcquirePartition(context.Background(), partitionID, ownerID, lease)
+		if errors.Is(err, repository.ErrPartitionLeaseHeld) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("acquire execution test partition: %v", err)
+		}
+		claim := model.ExecutionPartitionClaim{PartitionID: partitionID, OwnerID: ownerID, FencingToken: ownership.FencingToken}
+		t.Cleanup(func() {
+			if err := db.Where("partition_id = ?", partitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+				t.Errorf("clean execution partition ownership fixture: %v", err)
+			}
+		})
+		return symbol, claim
+	}
+	t.Fatal("could not acquire an unused test partition after 256 symbol attempts")
+	return "", model.ExecutionPartitionClaim{}
 }
 
 func openTradingExecutionTestDB(t *testing.T) *gorm.DB {

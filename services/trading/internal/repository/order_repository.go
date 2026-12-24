@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -38,11 +39,16 @@ var recoveryOrderStatuses = []model.OrderStatus{
 }
 
 type OrderRepository struct {
-	db *gorm.DB
+	db              *gorm.DB
+	partitionMapper *partition.Mapper
 }
 
-func NewOrderRepository(db *gorm.DB) *OrderRepository {
-	return &OrderRepository{db: db}
+func NewOrderRepository(db *gorm.DB, mappers ...*partition.Mapper) *OrderRepository {
+	mapper := partition.NewDefaultMapper()
+	if len(mappers) > 0 && mappers[0] != nil {
+		mapper = mappers[0]
+	}
+	return &OrderRepository{db: db, partitionMapper: mapper}
 }
 
 // CreateOrder stores a new order and identifies duplicate user-scoped keys.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 )
@@ -24,6 +25,7 @@ type matchedExecutionStoreStub struct {
 func (s *matchedExecutionStoreStub) RecordMatch(
 	_ context.Context,
 	event *model.ExecutionEvent,
+	_ model.ExecutionPartitionClaim,
 	update repository.MatchOrderUpdater,
 ) (*repository.RecordedMatch, error) {
 	s.called = true
@@ -105,6 +107,18 @@ func TestExecutionServiceRejectsWrongOrderPair(t *testing.T) {
 	}
 }
 
+func TestExecutionServiceRejectsPartitionMismatchBeforeStore(t *testing.T) {
+	store := validMatchedExecutionStore()
+	request := recordMatchRequest(store)
+	request.PartitionClaim.PartitionID = (request.PartitionClaim.PartitionID + 1) % partition.DefaultPartitionCount
+	if _, err := NewExecutionService(store).RecordMatch(context.Background(), request); !errors.Is(err, repository.ErrExecutionPartitionMismatch) {
+		t.Fatalf("partition mismatch error = %v, want ErrExecutionPartitionMismatch", err)
+	}
+	if store.called {
+		t.Fatal("partition mismatch reached execution persistence")
+	}
+}
+
 func validMatchedExecutionStore() *matchedExecutionStoreStub {
 	buyLimit, sellLimit := int64(1100), int64(900)
 	return &matchedExecutionStoreStub{
@@ -117,8 +131,11 @@ func validMatchedExecutionStore() *matchedExecutionStoreStub {
 }
 
 func recordMatchRequest(store *matchedExecutionStoreStub) RecordMatchRequest {
+	mapper := partition.NewDefaultMapper()
+	partitionID, _ := mapper.PartitionID("INFY")
 	return RecordMatchRequest{
 		ExecutionID: uuid.New(), Symbol: " infy ", BuyOrderID: store.buy.ID, SellOrderID: store.sell.ID,
-		Quantity: 5, PricePaise: 1000,
+		PartitionClaim: model.ExecutionPartitionClaim{PartitionID: partitionID, OwnerID: "execution-test", FencingToken: 1},
+		Quantity:       5, PricePaise: 1000,
 	}
 }

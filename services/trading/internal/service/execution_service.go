@@ -9,30 +9,37 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"gorm.io/gorm"
 )
 
 type MatchedExecutionStore interface {
-	RecordMatch(context.Context, *model.ExecutionEvent, repository.MatchOrderUpdater) (*repository.RecordedMatch, error)
+	RecordMatch(context.Context, *model.ExecutionEvent, model.ExecutionPartitionClaim, repository.MatchOrderUpdater) (*repository.RecordedMatch, error)
 }
 
 type ExecutionService struct {
-	store MatchedExecutionStore
+	store           MatchedExecutionStore
+	partitionMapper *partition.Mapper
 }
 
-func NewExecutionService(store MatchedExecutionStore) *ExecutionService {
-	return &ExecutionService{store: store}
+func NewExecutionService(store MatchedExecutionStore, mappers ...*partition.Mapper) *ExecutionService {
+	mapper := partition.NewDefaultMapper()
+	if len(mappers) > 0 && mappers[0] != nil {
+		mapper = mappers[0]
+	}
+	return &ExecutionService{store: store, partitionMapper: mapper}
 }
 
 type RecordMatchRequest struct {
-	ExecutionID uuid.UUID
-	Symbol      string
-	BuyOrderID  uuid.UUID
-	SellOrderID uuid.UUID
-	Quantity    int64
-	PricePaise  int64
+	ExecutionID    uuid.UUID
+	Symbol         string
+	PartitionClaim model.ExecutionPartitionClaim
+	BuyOrderID     uuid.UUID
+	SellOrderID    uuid.UUID
+	Quantity       int64
+	PricePaise     int64
 }
 
 // RecordMatch commits one canonical two-sided execution. The caller must
@@ -44,17 +51,23 @@ func (s *ExecutionService) RecordMatch(ctx context.Context, request RecordMatchR
 		request.Quantity <= 0 || request.PricePaise <= 0 {
 		return nil, fmt.Errorf("%w: valid execution, symbol, order IDs, quantity, and price are required", ErrInvalidExecution)
 	}
-
 	notional := new(big.Int).Mul(big.NewInt(request.Quantity), big.NewInt(request.PricePaise))
 	if !notional.IsInt64() || notional.Sign() <= 0 {
 		return nil, fmt.Errorf("%w: execution notional exceeds the supported paise range", ErrInvalidExecution)
+	}
+	if request.PartitionClaim.OwnerID == "" || request.PartitionClaim.FencingToken <= 0 || request.PartitionClaim.PartitionID < 0 {
+		return nil, repository.ErrExecutionPartitionOwnershipLost
+	}
+	expectedPartition, err := s.partitionMapper.PartitionID(request.Symbol)
+	if err != nil || expectedPartition != request.PartitionClaim.PartitionID {
+		return nil, repository.ErrExecutionPartitionMismatch
 	}
 	event := &model.ExecutionEvent{
 		ID: request.ExecutionID, Symbol: request.Symbol,
 		BuyOrderID: request.BuyOrderID, SellOrderID: request.SellOrderID,
 		Quantity: request.Quantity, PricePaise: request.PricePaise, NotionalPaise: notional.Int64(),
 	}
-	result, err := s.store.RecordMatch(ctx, event, func(
+	result, err := s.store.RecordMatch(ctx, event, request.PartitionClaim, func(
 		buyOrder, sellOrder *model.Order,
 		buyFills, sellFills []model.Fill,
 		databaseNow time.Time,

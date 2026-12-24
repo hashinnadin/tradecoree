@@ -14,3 +14,11 @@ type PartitionOwnership struct {
 }
 
 func (PartitionOwnership) TableName() string { return "partition_ownership" }
+
+// ExecutionPartitionClaim identifies the owner authorized to persist an
+// execution for one symbol partition.
+type ExecutionPartitionClaim struct {
+	PartitionID  int
+	OwnerID      string
+	FencingToken int64
+}
