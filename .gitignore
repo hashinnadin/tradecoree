@@ -15,6 +15,11 @@ Thumbs.db
 # Private keys
 *.pem
 
+# Sensitive private-key and certificate bundle files
+*.key
+*.p12
+*.pfx
+
 # Environment examples
 .env.*
 !.env.example
