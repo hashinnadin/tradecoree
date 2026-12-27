@@ -13,6 +13,7 @@ import (
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testing.T) {
@@ -162,6 +163,7 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 	ctx := context.Background()
 	const commandCount = 8
 	cleanupPreviousMatchingCommandClaimFixtures(t, db)
+	partitionClaim := acquireMatchingCommandPartition(t, db, "INFY", time.Minute)
 	orderIDs := make([]uuid.UUID, 0, commandCount+1)
 	t.Cleanup(func() {
 		if len(orderIDs) == 0 {
@@ -189,7 +191,7 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			command, err := commandRepo.ClaimNext(ctx, time.Minute)
+			command, err := commandRepo.ClaimNext(ctx, partitionClaim.PartitionID, partitionClaim.OwnerID, partitionClaim.FencingToken, time.Minute)
 			if err != nil {
 				errorsFound <- err
 				return
@@ -217,12 +219,12 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 	if len(uniqueClaims) != commandCount {
 		t.Fatalf("unique concurrently claimed commands = %d, want %d", len(uniqueClaims), commandCount)
 	}
-	if command, err := commandRepo.ClaimNext(ctx, time.Minute); err != nil || command != nil {
+	if command, err := commandRepo.ClaimNext(ctx, partitionClaim.PartitionID, partitionClaim.OwnerID, partitionClaim.FencingToken, time.Minute); err != nil || command != nil {
 		t.Fatalf("claim after all commands leased = %+v, error=%v", command, err)
 	}
 
 	staleFixtureCommandID := createMatchingCommandFixture(t, db, &orderIDs, "stale")
-	oldClaim, err := commandRepo.ClaimNext(ctx, time.Minute)
+	oldClaim, err := commandRepo.ClaimNext(ctx, partitionClaim.PartitionID, partitionClaim.OwnerID, partitionClaim.FencingToken, time.Minute)
 	if err != nil || oldClaim == nil || oldClaim.ID != staleFixtureCommandID {
 		t.Fatalf("first stale-token claim = %+v, error=%v", oldClaim, err)
 	}
@@ -230,7 +232,24 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 		Update("locked_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
 		t.Fatalf("expire command lease: %v", err)
 	}
-	newClaim, err := commandRepo.ClaimNext(ctx, time.Minute)
+	if err := commandRepo.Complete(ctx, oldClaim); !errors.Is(err, repository.ErrMatchingCommandClaimLost) {
+		t.Fatalf("expired-token completion before reclaim = %v, want claim lost", err)
+	}
+	if err := commandRepo.Retry(ctx, oldClaim, "EXPIRED", 0); !errors.Is(err, repository.ErrMatchingCommandClaimLost) {
+		t.Fatalf("expired-token retry before reclaim = %v, want claim lost", err)
+	}
+	if err := commandRepo.Fail(ctx, oldClaim, "EXPIRED"); !errors.Is(err, repository.ErrMatchingCommandClaimLost) {
+		t.Fatalf("expired-token failure before reclaim = %v, want claim lost", err)
+	}
+	var expiredBeforeReclaim model.MatchingCommand
+	if err := db.First(&expiredBeforeReclaim, "id = ?", oldClaim.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if expiredBeforeReclaim.Status != model.MatchingCommandProcessing || expiredBeforeReclaim.Attempts != oldClaim.Attempts ||
+		expiredBeforeReclaim.ClaimToken == nil || *expiredBeforeReclaim.ClaimToken != *oldClaim.ClaimToken {
+		t.Fatalf("expired claim was modified before reclaim: %+v", expiredBeforeReclaim)
+	}
+	newClaim, err := commandRepo.ClaimNext(ctx, partitionClaim.PartitionID, partitionClaim.OwnerID, partitionClaim.FencingToken, time.Minute)
 	if err != nil || newClaim == nil || newClaim.ID != oldClaim.ID || newClaim.OrderID != oldClaim.OrderID || newClaim.Attempts != oldClaim.Attempts+1 {
 		t.Fatalf("reclaim expired lease = %+v, error=%v", newClaim, err)
 	}
@@ -248,7 +267,153 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 	}
 }
 
+func TestMatchingCommandPostgresPartitionScopedClaimsAndDifferentPartitions(t *testing.T) {
+	db := openTradingTestDatabase(t)
+	commandRepo := repository.NewMatchingCommandRepository(db)
+	ctx := context.Background()
+	symbolA, symbolB := symbolsForDifferentPartitions(t)
+	claimA := acquireMatchingCommandPartition(t, db, symbolA, time.Minute)
+	claimB := acquireMatchingCommandPartition(t, db, symbolB, time.Minute)
+	orderIDs := make([]uuid.UUID, 0, 2)
+	t.Cleanup(func() { cleanupMatchingCommandFixtures(t, db, orderIDs) })
+	commandA := createMatchingCommandFixtureForSymbol(t, db, &orderIDs, "partition-a", symbolA)
+	commandB := createMatchingCommandFixtureForSymbol(t, db, &orderIDs, "partition-b", symbolB)
+
+	claim, err := commandRepo.ClaimNext(ctx, claimA.PartitionID, "wrong-owner", claimA.FencingToken, time.Minute)
+	if claim != nil || !errors.Is(err, repository.ErrMatchingCommandPartitionOwnershipLost) {
+		t.Fatalf("wrong-owner claim = %+v, %v; want ownership lost", claim, err)
+	}
+	claim, err = commandRepo.ClaimNext(ctx, claimA.PartitionID, claimA.OwnerID, claimA.FencingToken+1, time.Minute)
+	if claim != nil || !errors.Is(err, repository.ErrMatchingCommandPartitionOwnershipLost) {
+		t.Fatalf("wrong-token claim = %+v, %v; want ownership lost", claim, err)
+	}
+	assertMatchingCommandUnchanged(t, db, commandA)
+
+	start := make(chan struct{})
+	results := make(chan struct {
+		partitionID int
+		command     *model.MatchingCommand
+		err         error
+	}, 2)
+	for _, ownerClaim := range []model.ExecutionPartitionClaim{claimA, claimB} {
+		ownerClaim := ownerClaim
+		go func() {
+			<-start
+			command, claimErr := commandRepo.ClaimNext(ctx, ownerClaim.PartitionID, ownerClaim.OwnerID, ownerClaim.FencingToken, time.Minute)
+			results <- struct {
+				partitionID int
+				command     *model.MatchingCommand
+				err         error
+			}{ownerClaim.PartitionID, command, claimErr}
+		}()
+	}
+	close(start)
+	claimedByPartition := map[int]uuid.UUID{}
+	for i := 0; i < 2; i++ {
+		result := <-results
+		if result.err != nil || result.command == nil {
+			t.Fatalf("partition %d claim = %+v, %v", result.partitionID, result.command, result.err)
+		}
+		claimedByPartition[result.partitionID] = result.command.ID
+	}
+	if claimedByPartition[claimA.PartitionID] != commandA || claimedByPartition[claimB.PartitionID] != commandB {
+		t.Fatalf("partition claims = %v, want %d:%s and %d:%s", claimedByPartition,
+			claimA.PartitionID, commandA, claimB.PartitionID, commandB)
+	}
+}
+
+func TestMatchingCommandPostgresRejectsExpiredAndMissingPartitionOwnership(t *testing.T) {
+	db := openTradingTestDatabase(t)
+	commandRepo := repository.NewMatchingCommandRepository(db)
+	ctx := context.Background()
+	claim := acquireMatchingCommandPartition(t, db, "INFY", time.Minute)
+	orderIDs := make([]uuid.UUID, 0, 1)
+	t.Cleanup(func() { cleanupMatchingCommandFixtures(t, db, orderIDs) })
+	commandID := createMatchingCommandFixture(t, db, &orderIDs, "partition-lease")
+	if err := db.Model(&model.PartitionOwnership{}).Where("partition_id = ?", claim.PartitionID).
+		Update("lease_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
+		t.Fatalf("expire partition ownership: %v", err)
+	}
+	if command, err := commandRepo.ClaimNext(ctx, claim.PartitionID, claim.OwnerID, claim.FencingToken, time.Minute); command != nil || !errors.Is(err, repository.ErrMatchingCommandPartitionOwnershipLost) {
+		t.Fatalf("expired partition claim = %+v, %v; want ownership lost", command, err)
+	}
+	assertMatchingCommandUnchanged(t, db, commandID)
+	if err := db.Where("partition_id = ?", claim.PartitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+		t.Fatalf("delete partition ownership: %v", err)
+	}
+	if command, err := commandRepo.ClaimNext(ctx, claim.PartitionID, claim.OwnerID, claim.FencingToken, time.Minute); command != nil || !errors.Is(err, repository.ErrMatchingCommandPartitionOwnershipLost) {
+		t.Fatalf("missing partition claim = %+v, %v; want ownership lost", command, err)
+	}
+	assertMatchingCommandUnchanged(t, db, commandID)
+}
+
+func TestMatchingCommandPostgresPartitionTakeoverRacesClaim(t *testing.T) {
+	db := openTradingTestDatabase(t)
+	commandRepo := repository.NewMatchingCommandRepository(db)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	claim := acquireMatchingCommandPartition(t, db, "INFY", 500*time.Millisecond)
+	orderIDs := make([]uuid.UUID, 0, 1)
+	t.Cleanup(func() { cleanupMatchingCommandFixtures(t, db, orderIDs) })
+	commandID := createMatchingCommandFixture(t, db, &orderIDs, "partition-takeover-race")
+
+	locked := make(chan struct{})
+	releaseLock := make(chan struct{})
+	lockResult := make(chan error, 1)
+	go func() {
+		lockResult <- db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var ownership model.PartitionOwnership
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				First(&ownership, "partition_id = ?", claim.PartitionID).Error; err != nil {
+				return err
+			}
+			close(locked)
+			<-releaseLock
+			return nil
+		})
+	}()
+	select {
+	case <-locked:
+	case <-ctx.Done():
+		t.Fatal("could not lock partition ownership fixture")
+	}
+	time.Sleep(600 * time.Millisecond)
+
+	newOwner := "matching-command-takeover-" + uuid.NewString()
+	takeoverResult := make(chan error, 1)
+	go func() {
+		_, err := repository.NewPartitionOwnershipRepository(db).
+			AcquirePartition(ctx, claim.PartitionID, newOwner, time.Minute)
+		takeoverResult <- err
+	}()
+	claimResult := make(chan error, 1)
+	go func() {
+		command, err := commandRepo.ClaimNext(ctx, claim.PartitionID, claim.OwnerID, claim.FencingToken, time.Minute)
+		if err == nil && command != nil {
+			claimResult <- errors.New("stale partition owner claimed a command")
+			return
+		}
+		claimResult <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(releaseLock)
+	if err := <-lockResult; err != nil {
+		t.Fatalf("release held ownership transaction: %v", err)
+	}
+	if err := <-takeoverResult; err != nil {
+		t.Fatalf("take over expired partition: %v", err)
+	}
+	if err := <-claimResult; !errors.Is(err, repository.ErrMatchingCommandPartitionOwnershipLost) {
+		t.Fatalf("stale claim during takeover = %v, want ownership lost", err)
+	}
+	assertMatchingCommandUnchanged(t, db, commandID)
+}
+
 func createMatchingCommandFixture(t *testing.T, db *gorm.DB, orderIDs *[]uuid.UUID, key string) uuid.UUID {
+	return createMatchingCommandFixtureForSymbol(t, db, orderIDs, key, "INFY")
+}
+
+func createMatchingCommandFixtureForSymbol(t *testing.T, db *gorm.DB, orderIDs *[]uuid.UUID, key, symbol string) uuid.UUID {
 	t.Helper()
 	orderID, userID := uuid.New(), uuid.New()
 	price := int64(100)
@@ -256,22 +421,19 @@ func createMatchingCommandFixture(t *testing.T, db *gorm.DB, orderIDs *[]uuid.UU
 	acceptedAt := time.Now().UTC()
 	order := model.Order{
 		ID: orderID, UserID: userID, IdempotencyKey: "matching-command-claim-fixture-" + key + "-" + uuid.NewString(),
-		RequestHash: "matching-command-claim-test", Symbol: "INFY", Side: model.OrderSideBuy,
+		RequestHash: "matching-command-claim-test", Symbol: symbol, Side: model.OrderSideBuy,
 		Type: model.OrderTypeLimit, TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusOpen,
 		Quantity: 1, LimitPricePaise: &price, ReservedCashPaise: 100, AcceptedAt: &acceptedAt, Version: 3,
 	}
 	if err := db.Create(&order).Error; err != nil {
 		t.Fatalf("create matching command order fixture: %v", err)
 	}
+	partitionID, err := partition.NewDefaultMapper().PartitionID(order.Symbol)
+	if err != nil {
+		t.Fatalf("map matching command fixture symbol: %v", err)
+	}
 	command := model.MatchingCommand{
-		ID: uuid.New(), OrderID: orderID, Symbol: order.Symbol,
-		PartitionID: func() int {
-			id, err := partition.NewDefaultMapper().PartitionID(order.Symbol)
-			if err != nil {
-				t.Fatalf("map matching command fixture symbol: %v", err)
-			}
-			return id
-		}(),
+		ID: uuid.New(), OrderID: orderID, Symbol: order.Symbol, PartitionID: partitionID,
 		Status:      model.MatchingCommandPending,
 		AvailableAt: fixtureTime, CreatedAt: fixtureTime, UpdatedAt: fixtureTime,
 	}
@@ -280,6 +442,78 @@ func createMatchingCommandFixture(t *testing.T, db *gorm.DB, orderIDs *[]uuid.UU
 	}
 	*orderIDs = append(*orderIDs, orderID)
 	return command.ID
+}
+
+func acquireMatchingCommandPartition(
+	t *testing.T,
+	db *gorm.DB,
+	symbol string,
+	lease time.Duration,
+) model.ExecutionPartitionClaim {
+	t.Helper()
+	partitionID, err := partition.NewDefaultMapper().PartitionID(symbol)
+	if err != nil {
+		t.Fatalf("map test symbol %q: %v", symbol, err)
+	}
+	ownerID := "matching-command-test-" + uuid.NewString()
+	ownership, err := repository.NewPartitionOwnershipRepository(db).
+		AcquirePartition(context.Background(), partitionID, ownerID, lease)
+	if err != nil {
+		t.Fatalf("acquire test partition %d: %v", partitionID, err)
+	}
+	t.Cleanup(func() {
+		if err := db.Where("partition_id = ?", partitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+			t.Errorf("clean matching command partition ownership: %v", err)
+		}
+	})
+	return model.ExecutionPartitionClaim{PartitionID: partitionID, OwnerID: ownerID, FencingToken: ownership.FencingToken}
+}
+
+func symbolsForDifferentPartitions(t *testing.T) (string, string) {
+	t.Helper()
+	mapper := partition.NewDefaultMapper()
+	firstSymbol, firstID := "", -1
+	for _, symbol := range []string{"INFY", "TCS", "RELIANCE", "HDFCBANK", "ICICIBANK", "SBIN", "ITC", "WIPRO", "BHARTIARTL", "LT"} {
+		id, err := mapper.PartitionID(symbol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if firstID == -1 {
+			firstSymbol, firstID = symbol, id
+			continue
+		}
+		if id != firstID {
+			return firstSymbol, symbol
+		}
+	}
+	t.Fatal("test symbols did not map to two distinct partitions")
+	return "", ""
+}
+
+func cleanupMatchingCommandFixtures(t *testing.T, db *gorm.DB, orderIDs []uuid.UUID) {
+	t.Helper()
+	if len(orderIDs) == 0 {
+		return
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.MatchingCommand{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id IN ?", orderIDs).Delete(&model.Order{}).Error
+	}); err != nil {
+		t.Errorf("clean matching command fixtures: %v", err)
+	}
+}
+
+func assertMatchingCommandUnchanged(t *testing.T, db *gorm.DB, commandID uuid.UUID) {
+	t.Helper()
+	var command model.MatchingCommand
+	if err := db.First(&command, "id = ?", commandID).Error; err != nil {
+		t.Fatalf("load command after rejected claim: %v", err)
+	}
+	if command.Status != model.MatchingCommandPending || command.Attempts != 0 || command.ClaimToken != nil || command.ClaimedAt != nil || command.LockedUntil != nil {
+		t.Fatalf("rejected claim modified command: %+v", command)
+	}
 }
 
 func cleanupPreviousMatchingCommandClaimFixtures(t *testing.T, db *gorm.DB) {

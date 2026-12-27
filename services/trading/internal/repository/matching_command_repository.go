@@ -15,6 +15,7 @@ import (
 )
 
 var ErrMatchingCommandClaimLost = errors.New("matching command claim was lost")
+var ErrMatchingCommandPartitionOwnershipLost = ErrPartitionLeaseLost
 
 var matchingCommandPartitionMapper = partition.NewDefaultMapper()
 
@@ -24,19 +25,51 @@ func NewMatchingCommandRepository(db *gorm.DB) *MatchingCommandRepository {
 	return &MatchingCommandRepository{db: db}
 }
 
-// ClaimNext claims the oldest available command. Expired processing leases are
-// reclaimable, and the new claim token fences off the previous claimant.
-func (r *MatchingCommandRepository) ClaimNext(ctx context.Context, lease time.Duration) (*model.MatchingCommand, error) {
+// ClaimNext claims the oldest available command in a partition owned by the
+// supplied active fencing claim. Expired processing leases are reclaimable,
+// and the new command token fences off the previous claimant.
+func (r *MatchingCommandRepository) ClaimNext(
+	ctx context.Context,
+	partitionID int,
+	ownerID string,
+	fencingToken int64,
+	lease time.Duration,
+) (*model.MatchingCommand, error) {
+	ownerID = strings.TrimSpace(ownerID)
+	if partitionID < 0 || partitionID >= matchingCommandPartitionMapper.PartitionCount() || ownerID == "" || fencingToken <= 0 {
+		return nil, ErrInvalidPartitionLease
+	}
 	if lease <= 0 {
 		return nil, errors.New("matching command lease must be positive")
 	}
 	var claimed *model.MatchingCommand
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock ownership first, matching RecordMatch's partition-first lock
+		// order. Check lease time only after acquiring the row lock so time spent
+		// waiting for a previous holder cannot make an expired lease look active.
+		var ownership model.PartitionOwnership
+		ownershipErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&ownership, "partition_id = ?", partitionID).Error
+		if errors.Is(ownershipErr, gorm.ErrRecordNotFound) {
+			return ErrMatchingCommandPartitionOwnershipLost
+		}
+		if ownershipErr != nil {
+			return fmt.Errorf("lock matching partition ownership: %w", ownershipErr)
+		}
+		var leaseActive bool
+		if err := tx.Raw("SELECT lease_until > clock_timestamp() FROM partition_ownership WHERE partition_id = ?", partitionID).
+			Scan(&leaseActive).Error; err != nil {
+			return fmt.Errorf("validate matching partition lease time: %w", err)
+		}
+		if ownership.OwnerID == nil || *ownership.OwnerID != ownerID || ownership.FencingToken != fencingToken || !leaseActive {
+			return ErrMatchingCommandPartitionOwnershipLost
+		}
+
 		var command model.MatchingCommand
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where(`(status = ? AND available_at <= clock_timestamp()) OR
-				(status = ? AND locked_until IS NOT NULL AND locked_until <= clock_timestamp())`,
-				model.MatchingCommandPending, model.MatchingCommandProcessing).
+			Where(`partition_id = ? AND ((status = ? AND available_at <= clock_timestamp()) OR
+				(status = ? AND locked_until IS NOT NULL AND locked_until <= clock_timestamp()))`,
+				partitionID, model.MatchingCommandPending, model.MatchingCommandProcessing).
 			Order("available_at ASC").Order("created_at ASC").Order("id ASC").
 			First(&command).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -47,7 +80,7 @@ func (r *MatchingCommandRepository) ClaimNext(ctx context.Context, lease time.Du
 		}
 
 		token := uuid.New()
-		result := tx.Model(&model.MatchingCommand{}).Where("id = ?", command.ID).Updates(map[string]interface{}{
+		result := tx.Model(&model.MatchingCommand{}).Where("id = ? AND partition_id = ?", command.ID, partitionID).Updates(map[string]interface{}{
 			"status":      model.MatchingCommandProcessing,
 			"attempts":    gorm.Expr("attempts + 1"),
 			"claim_token": token,
@@ -64,14 +97,9 @@ func (r *MatchingCommandRepository) ClaimNext(ctx context.Context, lease time.Du
 			return errors.New("matching command claim affected no rows")
 		}
 
-		claimTime := time.Now().UTC()
-		command.Status = model.MatchingCommandProcessing
-		command.Attempts++
-		command.ClaimToken = &token
-		command.ClaimedAt = &claimTime
-		leaseUntil := claimTime.Add(lease)
-		command.LockedUntil = &leaseUntil
-		command.UpdatedAt = claimTime
+		if err := tx.First(&command, "id = ?", command.ID).Error; err != nil {
+			return fmt.Errorf("reload claimed matching command: %w", err)
+		}
 		claimed = &command
 		return nil
 	})
@@ -86,7 +114,7 @@ func (r *MatchingCommandRepository) Complete(ctx context.Context, command *model
 		return err
 	}
 	result := r.db.WithContext(ctx).Model(&model.MatchingCommand{}).
-		Where("id = ? AND status = ? AND claim_token = ?", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
+		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
 		Updates(map[string]interface{}{
 			"status":       model.MatchingCommandSucceeded,
 			"finished_at":  gorm.Expr("clock_timestamp()"),
@@ -111,7 +139,7 @@ func (r *MatchingCommandRepository) Retry(ctx context.Context, command *model.Ma
 		return errors.New("matching command retry delay must not be negative")
 	}
 	result := r.db.WithContext(ctx).Model(&model.MatchingCommand{}).
-		Where("id = ? AND status = ? AND claim_token = ?", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
+		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
 		Updates(map[string]interface{}{
 			"status":          model.MatchingCommandPending,
 			"available_at":    gorm.Expr("clock_timestamp() + (? * interval '1 microsecond')", delay.Microseconds()),
@@ -134,7 +162,7 @@ func (r *MatchingCommandRepository) Fail(ctx context.Context, command *model.Mat
 		return err
 	}
 	result := r.db.WithContext(ctx).Model(&model.MatchingCommand{}).
-		Where("id = ? AND status = ? AND claim_token = ?", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
+		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
 		Updates(map[string]interface{}{
 			"status":          model.MatchingCommandPermanentFailure,
 			"finished_at":     gorm.Expr("clock_timestamp()"),
