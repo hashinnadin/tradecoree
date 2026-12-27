@@ -26,6 +26,18 @@ func main() {
 	if err := godotenv.Load(".env.trading"); err != nil {
 		log.Println(".env.trading file not found; using environment variables")
 	}
+	startupConfig, err := loadTradingStartupConfig()
+	if err != nil {
+		log.Fatalf("Trading startup configuration failed: %v", err)
+	}
+	log.Printf("Trading matching worker configuration loaded: max_partitions=%d ownership_lease=%s renewal_interval=%s command_lease=%s poll_interval=%s shutdown_timeout=%s",
+		startupConfig.MatchingWorker.MaxPartitions,
+		startupConfig.MatchingWorker.OwnershipLease,
+		startupConfig.MatchingWorker.RenewalInterval,
+		startupConfig.MatchingWorker.CommandLease,
+		startupConfig.MatchingWorker.PollInterval,
+		startupConfig.MatchingWorker.ShutdownTimeout,
+	)
 	grpcTLSConfig, gatewayDNSName, err := config.LoadGRPCServerTLS()
 	if err != nil {
 		log.Fatalf("Trading gRPC TLS configuration failed: %v", err)

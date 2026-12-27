@@ -4,9 +4,57 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 )
+
+func clearMatchingWorkerStartupEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		"TRADING_MATCHING_WORKER_MAX_PARTITIONS",
+		"TRADING_MATCHING_WORKER_OWNERSHIP_LEASE_SECONDS",
+		"TRADING_MATCHING_WORKER_RENEWAL_INTERVAL_SECONDS",
+		"TRADING_MATCHING_WORKER_COMMAND_LEASE_SECONDS",
+		"TRADING_MATCHING_WORKER_POLL_INTERVAL_MILLISECONDS",
+		"TRADING_MATCHING_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+	} {
+		t.Setenv(name, "")
+	}
+}
+
+func TestLoadTradingStartupConfigLoadsMatchingWorkerSettings(t *testing.T) {
+	clearMatchingWorkerStartupEnv(t)
+	t.Setenv("TRADING_MATCHING_WORKER_MAX_PARTITIONS", "6")
+	t.Setenv("TRADING_MATCHING_WORKER_OWNERSHIP_LEASE_SECONDS", "40")
+	t.Setenv("TRADING_MATCHING_WORKER_RENEWAL_INTERVAL_SECONDS", "8")
+	t.Setenv("TRADING_MATCHING_WORKER_COMMAND_LEASE_SECONDS", "25")
+	t.Setenv("TRADING_MATCHING_WORKER_POLL_INTERVAL_MILLISECONDS", "300")
+	t.Setenv("TRADING_MATCHING_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "7")
+
+	cfg, err := loadTradingStartupConfig()
+	if err != nil {
+		t.Fatalf("loadTradingStartupConfig() error = %v", err)
+	}
+	want := config.MatchingWorkerConfig{
+		MaxPartitions: 6, OwnershipLease: 40 * time.Second,
+		RenewalInterval: 8 * time.Second, CommandLease: 25 * time.Second,
+		PollInterval: 300 * time.Millisecond, ShutdownTimeout: 7 * time.Second,
+	}
+	if cfg.MatchingWorker != want {
+		t.Fatalf("matching worker config = %+v, want %+v", cfg.MatchingWorker, want)
+	}
+}
+
+func TestLoadTradingStartupConfigRejectsInvalidMatchingWorkerSettings(t *testing.T) {
+	clearMatchingWorkerStartupEnv(t)
+	t.Setenv("TRADING_MATCHING_WORKER_RENEWAL_INTERVAL_SECONDS", "30")
+
+	if _, err := loadTradingStartupConfig(); err == nil {
+		t.Fatal("expected invalid matching worker settings to fail startup config loading")
+	}
+}
 
 type fakeStartupRecovery struct {
 	called bool

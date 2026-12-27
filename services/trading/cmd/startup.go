@@ -4,11 +4,24 @@ import (
 	"context"
 	"errors"
 
+	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 )
 
 var errExpiryWorkerAlreadyStarted = errors.New("order expiry worker already started")
 var errWalletOperationWorkerAlreadyStarted = errors.New("wallet operation worker already started")
+
+type tradingStartupConfig struct {
+	MatchingWorker config.MatchingWorkerConfig
+}
+
+func loadTradingStartupConfig() (tradingStartupConfig, error) {
+	matchingWorker, err := config.LoadMatchingWorkerConfig()
+	if err != nil {
+		return tradingStartupConfig{}, err
+	}
+	return tradingStartupConfig{MatchingWorker: matchingWorker}, nil
+}
 
 type orderRecoveryRunner interface {
 	Run(context.Context) (service.RecoverySummary, error)
