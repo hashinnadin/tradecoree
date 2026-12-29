@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/config"
+	"github.com/hashinnadin/TradeCore/services/portfolio/infrastructure/config"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -22,7 +22,7 @@ func TestPortfolioServerAcceptsTradingClientMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal("could not determine Portfolio test working directory")
 	}
-	projectRoot, err := filepath.Abs(filepath.Join(workingDirectory, "..", "..", "..", ".."))
+	projectRoot, err := filepath.Abs(filepath.Join(workingDirectory, "..", "..", "..", "..", ".."))
 	if err != nil {
 		t.Fatal("could not resolve TradeCore project root")
 	}

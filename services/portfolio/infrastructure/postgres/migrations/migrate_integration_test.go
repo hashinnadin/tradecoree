@@ -4,12 +4,12 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/config"
+	"github.com/hashinnadin/TradeCore/services/portfolio/infrastructure/config"
 	"github.com/joho/godotenv"
 )
 
 func TestApplyConfiguredPortfolioMigrations(t *testing.T) {
-	if err := godotenv.Load("../../../../..\.env.portfolio"); err != nil {
+	if err := godotenv.Load("../../../../../.env.portfolio"); err != nil {
 		t.Skip(".env.portfolio is unavailable; skipping configured database migration check")
 	}
 	databaseConfig, err := config.LoadDatabaseConfig()
