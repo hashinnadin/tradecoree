@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/model"
+	model "github.com/hashinnadin/TradeCore/services/portfolio/domain"
 )
 
 // PortfolioRepository is the persistence capability required by Portfolio use cases.

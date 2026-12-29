@@ -9,7 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/portfolio/application/port/out"
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/model"
+	model "github.com/hashinnadin/TradeCore/services/portfolio/domain"
 )
 
 const (

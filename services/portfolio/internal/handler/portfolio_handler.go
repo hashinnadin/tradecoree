@@ -8,8 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/portfolio/application/usecase"
+	model "github.com/hashinnadin/TradeCore/services/portfolio/domain"
 	portfoliov1 "github.com/hashinnadin/TradeCore/services/portfolio/gen/portfolio/v1"
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/model"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"

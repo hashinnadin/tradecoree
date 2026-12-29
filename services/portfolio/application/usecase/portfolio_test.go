@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/model"
+	model "github.com/hashinnadin/TradeCore/services/portfolio/domain"
 )
 
 type repositoryStub struct {

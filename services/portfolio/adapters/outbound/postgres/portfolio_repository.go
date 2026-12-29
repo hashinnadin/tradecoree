@@ -1,4 +1,4 @@
-package repository
+package postgres
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/model"
+	model "github.com/hashinnadin/TradeCore/services/portfolio/domain"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -19,7 +19,7 @@ func NewPortfolioRepository(db *gorm.DB) *PortfolioRepository {
 }
 
 func (r *PortfolioRepository) ReserveShares(ctx context.Context, userID, orderID uuid.UUID, symbol string, quantity int64, idempotencyKey string) (*model.ShareReservation, error) {
-	var result model.ShareReservation
+	var result ShareReservationRecord
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockAdvisoryKey(tx, "idempotency:"+idempotencyKey); err != nil {
 			return err
@@ -27,7 +27,7 @@ func (r *PortfolioRepository) ReserveShares(ctx context.Context, userID, orderID
 		if err := lockAdvisoryKey(tx, "order:"+orderID.String()); err != nil {
 			return err
 		}
-		var prior model.HoldingsLedger
+		var prior HoldingsLedgerRecord
 		err := tx.Where("idempotency_key = ?", idempotencyKey).Take(&prior).Error
 		if err == nil {
 			if prior.OperationType != "RESERVE" || prior.UserID != userID || prior.OrderID != orderID || prior.Symbol != symbol || prior.Quantity != quantity {
@@ -39,7 +39,7 @@ func (r *PortfolioRepository) ReserveShares(ctx context.Context, userID, orderID
 			return fmt.Errorf("check reservation idempotency: %w", err)
 		}
 
-		var existing model.ShareReservation
+		var existing ShareReservationRecord
 		err = tx.Where("order_id = ?", orderID).Take(&existing).Error
 		if err == nil {
 			return model.ErrReservationExists
@@ -48,7 +48,7 @@ func (r *PortfolioRepository) ReserveShares(ctx context.Context, userID, orderID
 			return fmt.Errorf("check order reservation: %w", err)
 		}
 
-		var holding model.Holding
+		var holding HoldingRecord
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("user_id = ? AND symbol = ?", userID, symbol).Take(&holding).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -69,7 +69,7 @@ func (r *PortfolioRepository) ReserveShares(ctx context.Context, userID, orderID
 		}
 
 		now := time.Now().UTC()
-		result = model.ShareReservation{
+		result = ShareReservationRecord{
 			OrderID: orderID, UserID: userID, Symbol: symbol,
 			InitialQuantity: quantity, RemainingQuantity: quantity,
 			IdempotencyKey: idempotencyKey, Status: model.ReservationStatusActive,
@@ -78,7 +78,7 @@ func (r *PortfolioRepository) ReserveShares(ctx context.Context, userID, orderID
 		if err := tx.Create(&result).Error; err != nil {
 			return fmt.Errorf("create share reservation: %w", err)
 		}
-		ledger := model.HoldingsLedger{
+		ledger := HoldingsLedgerRecord{
 			UserID: userID, Symbol: symbol, OrderID: orderID,
 			OperationType: "RESERVE", Quantity: quantity,
 			ReservedQuantityDelta: quantity, IdempotencyKey: idempotencyKey, CreatedAt: now,
@@ -91,16 +91,17 @@ func (r *PortfolioRepository) ReserveShares(ctx context.Context, userID, orderID
 	if err != nil {
 		return nil, err
 	}
-	return &result, nil
+	resultDomain := result.domain()
+	return &resultDomain, nil
 }
 
 func (r *PortfolioRepository) ReleaseShares(ctx context.Context, userID, orderID uuid.UUID, idempotencyKey string) (*model.ShareReservation, error) {
-	var result model.ShareReservation
+	var result ShareReservationRecord
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockAdvisoryKey(tx, "idempotency:"+idempotencyKey); err != nil {
 			return err
 		}
-		var prior model.HoldingsLedger
+		var prior HoldingsLedgerRecord
 		err := tx.Where("idempotency_key = ?", idempotencyKey).Take(&prior).Error
 		if err == nil {
 			if prior.OperationType != "RELEASE" || prior.UserID != userID || prior.OrderID != orderID {
@@ -119,7 +120,7 @@ func (r *PortfolioRepository) ReleaseShares(ctx context.Context, userID, orderID
 			}
 			return fmt.Errorf("lock share reservation for release: %w", err)
 		}
-		var holding model.Holding
+		var holding HoldingRecord
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("user_id = ? AND symbol = ?", userID, result.Symbol).Take(&holding).Error; err != nil {
 			return fmt.Errorf("lock holding for share release: %w", err)
@@ -138,7 +139,7 @@ func (r *PortfolioRepository) ReleaseShares(ctx context.Context, userID, orderID
 			result.RemainingQuantity = 0
 			result.Status = model.ReservationStatusReleased
 			result.UpdatedAt = now
-			if err := tx.Model(&model.ShareReservation{}).Where("order_id = ? AND user_id = ?", orderID, userID).Updates(map[string]any{
+			if err := tx.Model(&ShareReservationRecord{}).Where("order_id = ? AND user_id = ?", orderID, userID).Updates(map[string]any{
 				"released_quantity":  result.ReleasedQuantity,
 				"remaining_quantity": 0,
 				"status":             result.Status,
@@ -147,7 +148,7 @@ func (r *PortfolioRepository) ReleaseShares(ctx context.Context, userID, orderID
 				return fmt.Errorf("update released share reservation: %w", err)
 			}
 		}
-		ledger := model.HoldingsLedger{
+		ledger := HoldingsLedgerRecord{
 			UserID: userID, Symbol: result.Symbol, OrderID: orderID,
 			OperationType: "RELEASE", Quantity: quantity,
 			ReservedQuantityDelta: -quantity, IdempotencyKey: idempotencyKey, CreatedAt: now,
@@ -160,25 +161,31 @@ func (r *PortfolioRepository) ReleaseShares(ctx context.Context, userID, orderID
 	if err != nil {
 		return nil, err
 	}
-	return &result, nil
+	resultDomain := result.domain()
+	return &resultDomain, nil
 }
 
 func (r *PortfolioRepository) GetHolding(ctx context.Context, userID uuid.UUID, symbol string) (*model.Holding, error) {
-	var holding model.Holding
+	var holding HoldingRecord
 	if err := r.db.WithContext(ctx).Where("user_id = ? AND symbol = ?", userID, symbol).Take(&holding).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, model.ErrHoldingNotFound
 		}
 		return nil, fmt.Errorf("get holding: %w", err)
 	}
-	return &holding, nil
+	holdingDomain := holding.domain()
+	return &holdingDomain, nil
 }
 
 func (r *PortfolioRepository) GetHoldings(ctx context.Context, userID uuid.UUID, limit, offset int) ([]model.Holding, error) {
-	var holdings []model.Holding
+	var records []HoldingRecord
 	if err := r.db.WithContext(ctx).Where("user_id = ?", userID).
-		Order("symbol ASC").Limit(limit).Offset(offset).Find(&holdings).Error; err != nil {
+		Order("symbol ASC").Limit(limit).Offset(offset).Find(&records).Error; err != nil {
 		return nil, fmt.Errorf("list user holdings: %w", err)
+	}
+	holdings := make([]model.Holding, 0, len(records))
+	for _, record := range records {
+		holdings = append(holdings, record.domain())
 	}
 	return holdings, nil
 }

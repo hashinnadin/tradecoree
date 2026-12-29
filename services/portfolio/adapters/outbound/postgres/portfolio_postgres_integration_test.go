@@ -1,4 +1,4 @@
-package repository
+package postgres
 
 import (
 	"context"
@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/model"
-	"github.com/hashinnadin/TradeCore/services/portfolio/migrations"
+	model "github.com/hashinnadin/TradeCore/services/portfolio/domain"
+	"github.com/hashinnadin/TradeCore/services/portfolio/infrastructure/postgres/migrations"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -127,7 +127,7 @@ func seedHolding(t *testing.T, db *gorm.DB, quantity int64) (uuid.UUID, string) 
 	t.Helper()
 	userID := uuid.New()
 	symbol := "T" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", ""))[:12]
-	holding := model.Holding{ID: uuid.New(), UserID: userID, Symbol: symbol, TotalQuantity: quantity, Version: 1}
+	holding := HoldingRecord{ID: uuid.New(), UserID: userID, Symbol: symbol, TotalQuantity: quantity, Version: 1}
 	if err := db.Create(&holding).Error; err != nil {
 		t.Fatalf("seed holding: %v", err)
 	}
