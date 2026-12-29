@@ -10,11 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hashinnadin/TradeCore/services/portfolio/application/usecase"
 	portfoliov1 "github.com/hashinnadin/TradeCore/services/portfolio/gen/portfolio/v1"
 	"github.com/hashinnadin/TradeCore/services/portfolio/internal/config"
 	"github.com/hashinnadin/TradeCore/services/portfolio/internal/handler"
 	"github.com/hashinnadin/TradeCore/services/portfolio/internal/repository"
-	"github.com/hashinnadin/TradeCore/services/portfolio/internal/service"
 	"github.com/hashinnadin/TradeCore/services/portfolio/migrations"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
@@ -48,7 +48,7 @@ func main() {
 		os.Exit(1)
 	}
 	portfolioRepository := repository.NewPortfolioRepository(db)
-	portfolioService := service.NewPortfolioService(portfolioRepository)
+	portfolioService := usecase.NewPortfolioUseCase(portfolioRepository)
 
 	port := os.Getenv("PORTFOLIO_GRPC_PORT")
 	if port == "" {

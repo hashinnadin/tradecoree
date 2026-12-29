@@ -1,11 +1,10 @@
-package service
+package usecase
 
 import (
 	"context"
 	"testing"
 
 	"github.com/google/uuid"
-	portfoliov1 "github.com/hashinnadin/TradeCore/services/portfolio/gen/portfolio/v1"
 	"github.com/hashinnadin/TradeCore/services/portfolio/internal/model"
 )
 
@@ -31,26 +30,26 @@ func (r *repositoryStub) GetHoldings(_ context.Context, _ uuid.UUID, limit, offs
 	return nil, nil
 }
 
-func TestPortfolioServiceValidatesReservationRequestBeforeRepository(t *testing.T) {
+func TestPortfolioUseCaseValidatesReservationRequestBeforeRepository(t *testing.T) {
 	repo := &repositoryStub{}
-	svc := NewPortfolioService(repo)
-	_, err := svc.ReserveShares(context.Background(), uuid.New(), &portfoliov1.ReserveSharesRequest{
-		OrderId: "not-a-uuid", Symbol: "RELIANCE", Quantity: 1, IdempotencyKey: "key",
+	useCase := NewPortfolioUseCase(repo)
+	_, err := useCase.ReserveShares(context.Background(), ReserveSharesRequest{
+		UserID: uuid.New(), OrderID: "not-a-uuid", Symbol: "RELIANCE", Quantity: 1, IdempotencyKey: "key",
 	})
 	if err == nil || repo.called {
 		t.Fatalf("error=%v repository_called=%t, want validation error before repository", err, repo.called)
 	}
 }
 
-func TestPortfolioServicePaginationDefaultsAndCapsLimit(t *testing.T) {
+func TestPortfolioUseCasePaginationDefaultsAndCapsLimit(t *testing.T) {
 	repo := &repositoryStub{}
-	svc := NewPortfolioService(repo)
-	_, limit, offset, err := svc.GetHoldings(context.Background(), uuid.New(), 0, 0)
-	if err != nil || limit != defaultPageSize || offset != 0 || repo.limit != defaultPageSize {
-		t.Fatalf("default pagination limit=%d offset=%d repo_limit=%d err=%v", limit, offset, repo.limit, err)
+	useCase := NewPortfolioUseCase(repo)
+	result, err := useCase.GetHoldings(context.Background(), GetHoldingsRequest{UserID: uuid.New()})
+	if err != nil || result.Limit != defaultPageSize || result.Offset != 0 || repo.limit != defaultPageSize {
+		t.Fatalf("default pagination result=%+v repo_limit=%d err=%v", result, repo.limit, err)
 	}
-	_, limit, _, err = svc.GetHoldings(context.Background(), uuid.New(), maximumPageSize+1, 9)
-	if err != nil || limit != maximumPageSize || repo.limit != maximumPageSize || repo.offset != 9 {
-		t.Fatalf("capped pagination limit=%d repo_limit=%d offset=%d err=%v", limit, repo.limit, repo.offset, err)
+	result, err = useCase.GetHoldings(context.Background(), GetHoldingsRequest{UserID: uuid.New(), Limit: maximumPageSize + 1, Offset: 9})
+	if err != nil || result.Limit != maximumPageSize || repo.limit != maximumPageSize || repo.offset != 9 {
+		t.Fatalf("capped pagination result=%+v repo_limit=%d offset=%d err=%v", result, repo.limit, repo.offset, err)
 	}
 }
