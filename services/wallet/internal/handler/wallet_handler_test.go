@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/wallet/application/usecase"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
+	"github.com/hashinnadin/TradeCore/services/wallet/internal/adapter"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/model"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/service"
@@ -23,13 +25,13 @@ func TestToGRPCError(t *testing.T) {
 		err  error
 		code codes.Code
 	}{
-		{name: "invalid amount", err: model.ErrInvalidAmount, code: codes.InvalidArgument},
-		{name: "missing idempotency key", err: model.ErrIdempotencyKeyRequired, code: codes.InvalidArgument},
-		{name: "reused idempotency key", err: model.ErrIdempotencyKeyConflict, code: codes.AlreadyExists},
-		{name: "insufficient available balance", err: model.ErrInsufficientBalance, code: codes.FailedPrecondition},
-		{name: "insufficient reserved balance", err: model.ErrInsufficientReservedFunds, code: codes.FailedPrecondition},
-		{name: "wallet not found", err: model.ErrWalletNotFound, code: codes.NotFound},
-		{name: "balance overflow", err: model.ErrBalanceOverflow, code: codes.OutOfRange},
+		{name: "invalid amount", err: usecase.ErrInvalidAmount, code: codes.InvalidArgument},
+		{name: "missing idempotency key", err: usecase.ErrIdempotencyKeyRequired, code: codes.InvalidArgument},
+		{name: "reused idempotency key", err: usecase.ErrIdempotencyKeyConflict, code: codes.AlreadyExists},
+		{name: "insufficient available balance", err: usecase.ErrInsufficientBalance, code: codes.FailedPrecondition},
+		{name: "insufficient reserved balance", err: usecase.ErrInsufficientReservedFunds, code: codes.FailedPrecondition},
+		{name: "wallet not found", err: usecase.ErrWalletNotFound, code: codes.NotFound},
+		{name: "balance overflow", err: usecase.ErrBalanceOverflow, code: codes.OutOfRange},
 		{name: "unknown error", err: errUnknownWalletFailure{}, code: codes.Internal},
 	}
 
@@ -71,7 +73,8 @@ func setupWalletHandlerTest(t *testing.T) (*WalletHandler, *gorm.DB, uuid.UUID) 
 		_ = db.Where("id = ?", wallet.ID).Delete(&model.Wallet{}).Error
 	})
 	walletService := service.NewWalletService(db, repository.NewWalletRepository(db), repository.NewTransactionRepository(db))
-	return NewWalletHandler(walletService), db, userID
+	walletPort := adapter.NewWalletServiceAdapter(walletService)
+	return NewWalletHandler(usecase.NewWalletUseCase(walletPort)), db, userID
 }
 
 func walletContextForUser(userID uuid.UUID) context.Context {

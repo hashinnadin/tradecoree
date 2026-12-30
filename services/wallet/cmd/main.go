@@ -5,7 +5,9 @@ import (
 	"net"
 	"os"
 
+	"github.com/hashinnadin/TradeCore/services/wallet/application/usecase"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
+	"github.com/hashinnadin/TradeCore/services/wallet/internal/adapter"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/config"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/handler"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/repository"
@@ -49,7 +51,9 @@ func main() {
 		transactionRepo,
 	)
 
-	walletHandler := handler.NewWalletHandler(walletService)
+	walletRepository := adapter.NewWalletServiceAdapter(walletService)
+	walletUseCase := usecase.NewWalletUseCase(walletRepository)
+	walletHandler := handler.NewWalletHandler(walletUseCase)
 
 	port := os.Getenv("WALLET_GRPC_PORT")
 	if port == "" {

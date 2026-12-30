@@ -7,23 +7,21 @@ import (
 	"log"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/wallet/application/usecase"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/model"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/service"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"gorm.io/gorm"
 )
 
 type WalletHandler struct {
 	walletv1.UnimplementedWalletServiceServer
-	walletService *service.WalletService
+	walletUseCase *usecase.WalletUseCase
 }
 
-func NewWalletHandler(walletService *service.WalletService) *WalletHandler {
+func NewWalletHandler(walletUseCase *usecase.WalletUseCase) *WalletHandler {
 	return &WalletHandler{
-		walletService: walletService,
+		walletUseCase: walletUseCase,
 	}
 }
 
@@ -65,33 +63,32 @@ func toGRPCError(err error) error {
 	log.Printf("Wallet service error: %v", err)
 
 	switch {
-	case errors.Is(err, model.ErrUserIDRequired),
-		errors.Is(err, model.ErrInvalidWalletOrOrderID),
-		errors.Is(err, model.ErrInvalidAmount),
-		errors.Is(err, model.ErrInvalidReleaseAmount),
-		errors.Is(err, model.ErrIdempotencyKeyRequired):
+	case errors.Is(err, usecase.ErrUserIDRequired),
+		errors.Is(err, usecase.ErrInvalidWalletOrOrderID),
+		errors.Is(err, usecase.ErrInvalidAmount),
+		errors.Is(err, usecase.ErrInvalidReleaseAmount),
+		errors.Is(err, usecase.ErrIdempotencyKeyRequired):
 		return status.Error(codes.InvalidArgument, err.Error())
-	case errors.Is(err, model.ErrIdempotencyKeyConflict):
+	case errors.Is(err, usecase.ErrIdempotencyKeyConflict):
 		return status.Error(codes.AlreadyExists, err.Error())
-	case errors.Is(err, model.ErrDuplicateOrderReservation),
-		errors.Is(err, model.ErrDuplicateSettlement):
+	case errors.Is(err, usecase.ErrDuplicateOrderReservation),
+		errors.Is(err, usecase.ErrDuplicateSettlement):
 		return status.Error(codes.AlreadyExists, err.Error())
-	case errors.Is(err, model.ErrInsufficientBalance),
-		errors.Is(err, model.ErrInsufficientReservedFunds),
-		errors.Is(err, model.ErrReleaseExceedsReservation),
-		errors.Is(err, model.ErrReleasedExceedsReservation):
+	case errors.Is(err, usecase.ErrInsufficientBalance),
+		errors.Is(err, usecase.ErrInsufficientReservedFunds),
+		errors.Is(err, usecase.ErrReleaseExceedsReservation),
+		errors.Is(err, usecase.ErrReleasedExceedsReservation):
 		return status.Error(
 			codes.FailedPrecondition,
 			err.Error(),
 		)
-	case errors.Is(err, model.ErrWalletNotFound),
-		errors.Is(err, gorm.ErrRecordNotFound):
+	case errors.Is(err, usecase.ErrWalletNotFound):
 		return status.Error(
 			codes.NotFound,
 			"wallet not found",
 		)
-	case errors.Is(err, model.ErrBalanceOverflow),
-		errors.Is(err, model.ErrReservedBalanceOverflow):
+	case errors.Is(err, usecase.ErrBalanceOverflow),
+		errors.Is(err, usecase.ErrReservedBalanceOverflow):
 		return status.Error(codes.OutOfRange, err.Error())
 	}
 
@@ -111,7 +108,7 @@ func (h *WalletHandler) CreateWallet(
 		return nil, err
 	}
 
-	wallet, err := h.walletService.CreateWallet(userID)
+	wallet, err := h.walletUseCase.CreateWallet(ctx, userID)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -133,7 +130,7 @@ func (h *WalletHandler) GetBalance(
 		return nil, err
 	}
 
-	wallet, err := h.walletService.GetBalance(userID)
+	wallet, err := h.walletUseCase.GetBalance(ctx, usecase.GetBalanceRequest{UserID: userID})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -163,19 +160,17 @@ func (h *WalletHandler) AddFunds(
 		)
 	}
 
-	wallet, transactionID, err := h.walletService.AddFunds(
-		userID,
-		amount,
-		req.GetIdempotencyKey(),
-	)
+	result, err := h.walletUseCase.AddFunds(ctx, usecase.AddFundsRequest{
+		UserID: userID, AmountPaise: amount, IdempotencyKey: req.GetIdempotencyKey(),
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
 
 	return &walletv1.AddFundsResponse{
-		TransactionId:    transactionID.String(),
-		AvailableBalance: formatPaise(wallet.AvailableBalance),
-		ReservedBalance:  formatPaise(wallet.ReservedBalance),
+		TransactionId:    result.TransactionID.String(),
+		AvailableBalance: formatPaise(result.Wallet.AvailableBalance),
+		ReservedBalance:  formatPaise(result.Wallet.ReservedBalance),
 	}, nil
 }
 
@@ -196,19 +191,17 @@ func (h *WalletHandler) WithdrawFunds(
 		)
 	}
 
-	wallet, transactionID, err := h.walletService.WithdrawFunds(
-		userID,
-		amount,
-		req.GetIdempotencyKey(),
-	)
+	result, err := h.walletUseCase.WithdrawFunds(ctx, usecase.WithdrawFundsRequest{
+		UserID: userID, AmountPaise: amount, IdempotencyKey: req.GetIdempotencyKey(),
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
 
 	return &walletv1.WithdrawFundsResponse{
-		TransactionId:    transactionID.String(),
-		AvailableBalance: formatPaise(wallet.AvailableBalance),
-		ReservedBalance:  formatPaise(wallet.ReservedBalance),
+		TransactionId:    result.TransactionID.String(),
+		AvailableBalance: formatPaise(result.Wallet.AvailableBalance),
+		ReservedBalance:  formatPaise(result.Wallet.ReservedBalance),
 	}, nil
 }
 
@@ -221,11 +214,9 @@ func (h *WalletHandler) GetTransactionHistory(
 		return nil, err
 	}
 
-	transactions, err := h.walletService.GetTransactionHistory(
-		userID,
-		int(req.GetLimit()),
-		int(req.GetOffset()),
-	)
+	transactions, err := h.walletUseCase.GetTransactionHistory(ctx, usecase.GetTransactionHistoryRequest{
+		UserID: userID, Limit: int(req.GetLimit()), Offset: int(req.GetOffset()),
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -237,9 +228,9 @@ func (h *WalletHandler) GetTransactionHistory(
 			response.Transactions,
 			&walletv1.WalletTransaction{
 				TransactionId:   tx.ID.String(),
-				TransactionType: string(tx.Type),
-				Amount:          formatPaise(tx.Amount),
-				Status:          string(tx.Status),
+				TransactionType: tx.Type,
+				Amount:          formatPaise(tx.AmountPaise),
+				Status:          tx.Status,
 				CreatedAt:       tx.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
 			},
 		)
@@ -273,12 +264,9 @@ func (h *WalletHandler) ReserveFunds(
 		)
 	}
 
-	wallet, err := h.walletService.ReserveFunds(
-		userID,
-		orderID,
-		amount,
-		req.GetIdempotencyKey(),
-	)
+	wallet, err := h.walletUseCase.ReserveFunds(ctx, usecase.ReserveFundsRequest{
+		UserID: userID, OrderID: orderID, AmountPaise: amount, IdempotencyKey: req.GetIdempotencyKey(),
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -314,12 +302,9 @@ func (h *WalletHandler) ReleaseFunds(
 		)
 	}
 
-	wallet, err := h.walletService.ReleaseFunds(
-		userID,
-		orderID,
-		amount,
-		req.GetIdempotencyKey(),
-	)
+	wallet, err := h.walletUseCase.ReleaseFunds(ctx, usecase.ReleaseFundsRequest{
+		UserID: userID, OrderID: orderID, AmountPaise: amount, IdempotencyKey: req.GetIdempotencyKey(),
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -346,16 +331,16 @@ func (h *WalletHandler) SettleFunds(
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid amount")
 	}
-	wallet, transactionID, err := h.walletService.SettleFunds(
-		userID, orderID, amount, req.GetIdempotencyKey(),
-	)
+	result, err := h.walletUseCase.SettleFunds(ctx, usecase.SettleFundsRequest{
+		UserID: userID, OrderID: orderID, AmountPaise: amount, IdempotencyKey: req.GetIdempotencyKey(),
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
 	return &walletv1.SettleFundsResponse{
-		TransactionId:    transactionID.String(),
-		AvailableBalance: formatPaise(wallet.AvailableBalance),
-		ReservedBalance:  formatPaise(wallet.ReservedBalance),
+		TransactionId:    result.TransactionID.String(),
+		AvailableBalance: formatPaise(result.Wallet.AvailableBalance),
+		ReservedBalance:  formatPaise(result.Wallet.ReservedBalance),
 	}, nil
 }
 
