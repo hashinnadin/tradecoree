@@ -5,13 +5,11 @@ import (
 	"net"
 	"os"
 
+	"github.com/hashinnadin/TradeCore/services/wallet/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/wallet/application/usecase"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/adapter"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/config"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/handler"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/repository"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/service"
 	"github.com/hashinnadin/TradeCore/services/wallet/migrations"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
@@ -42,16 +40,7 @@ func main() {
 	}
 	log.Println("Wallet database migration completed.")
 
-	walletRepo := repository.NewWalletRepository(db)
-	transactionRepo := repository.NewTransactionRepository(db)
-
-	walletService := service.NewWalletService(
-		db,
-		walletRepo,
-		transactionRepo,
-	)
-
-	walletRepository := adapter.NewWalletServiceAdapter(walletService)
+	walletRepository := postgres.NewWalletRepository(db)
 	walletUseCase := usecase.NewWalletUseCase(walletRepository)
 	walletHandler := handler.NewWalletHandler(walletUseCase)
 

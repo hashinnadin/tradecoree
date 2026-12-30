@@ -42,8 +42,8 @@ type WalletTransaction struct {
 // entry. The current schema stores no separate reservation table.
 type WalletReservation struct {
 	WalletID       uuid.UUID
-	UserID         uuid.UUID
 	OrderID        uuid.UUID
 	Amount         int64
 	IdempotencyKey string
+	CreatedAt      time.Time
 }

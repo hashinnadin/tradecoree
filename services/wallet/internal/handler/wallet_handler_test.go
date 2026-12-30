@@ -6,12 +6,10 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/wallet/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/wallet/application/usecase"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/adapter"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/model"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/repository"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/service"
 	wallettesting "github.com/hashinnadin/TradeCore/services/wallet/internal/testing"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -72,8 +70,7 @@ func setupWalletHandlerTest(t *testing.T) (*WalletHandler, *gorm.DB, uuid.UUID) 
 		// Keep immutable ledger rows in the dedicated test database.
 		_ = db.Where("id = ?", wallet.ID).Delete(&model.Wallet{}).Error
 	})
-	walletService := service.NewWalletService(db, repository.NewWalletRepository(db), repository.NewTransactionRepository(db))
-	walletPort := adapter.NewWalletServiceAdapter(walletService)
+	walletPort := postgres.NewWalletRepository(db)
 	return NewWalletHandler(usecase.NewWalletUseCase(walletPort)), db, userID
 }
 

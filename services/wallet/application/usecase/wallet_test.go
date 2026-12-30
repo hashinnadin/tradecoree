@@ -8,22 +8,23 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/wallet/application/port/out"
+	"github.com/hashinnadin/TradeCore/services/wallet/domain"
 )
 
 type walletRepositoryFake struct {
-	wallet      out.WalletSnapshot
+	wallet      domain.Wallet
 	transaction uuid.UUID
-	history     []out.TransactionRecord
+	history     []domain.WalletTransaction
 	err         error
 	calls       int
 	lastFunds   out.FundsOperation
 	lastQuery   out.TransactionHistoryQuery
 }
 
-func (f *walletRepositoryFake) CreateWallet(_ context.Context, userID uuid.UUID) (out.WalletSnapshot, error) {
+func (f *walletRepositoryFake) CreateWallet(_ context.Context, userID uuid.UUID) (domain.Wallet, error) {
 	f.calls++
 	if f.err != nil {
-		return out.WalletSnapshot{}, f.err
+		return domain.Wallet{}, f.err
 	}
 	wallet := f.wallet
 	wallet.UserID = userID
@@ -39,21 +40,21 @@ func (f *walletRepositoryFake) WithdrawFunds(_ context.Context, operation out.Fu
 	f.lastFunds = operation
 	return out.WalletOperationResult{Wallet: f.wallet, TransactionID: f.transaction}, f.err
 }
-func (f *walletRepositoryFake) GetBalance(context.Context, uuid.UUID) (out.WalletSnapshot, error) {
+func (f *walletRepositoryFake) GetBalance(context.Context, uuid.UUID) (domain.Wallet, error) {
 	f.calls++
 	return f.wallet, f.err
 }
-func (f *walletRepositoryFake) GetTransactionHistory(_ context.Context, query out.TransactionHistoryQuery) ([]out.TransactionRecord, error) {
+func (f *walletRepositoryFake) GetTransactionHistory(_ context.Context, query out.TransactionHistoryQuery) ([]domain.WalletTransaction, error) {
 	f.calls++
 	f.lastQuery = query
 	return f.history, f.err
 }
-func (f *walletRepositoryFake) ReserveFunds(_ context.Context, operation out.FundsOperation) (out.WalletSnapshot, error) {
+func (f *walletRepositoryFake) ReserveFunds(_ context.Context, operation out.FundsOperation) (domain.Wallet, error) {
 	f.calls++
 	f.lastFunds = operation
 	return f.wallet, f.err
 }
-func (f *walletRepositoryFake) ReleaseFunds(_ context.Context, operation out.FundsOperation) (out.WalletSnapshot, error) {
+func (f *walletRepositoryFake) ReleaseFunds(_ context.Context, operation out.FundsOperation) (domain.Wallet, error) {
 	f.calls++
 	f.lastFunds = operation
 	return f.wallet, f.err
@@ -66,11 +67,11 @@ func (f *walletRepositoryFake) SettleFunds(_ context.Context, operation out.Fund
 
 func TestWalletUseCaseDelegatesOperations(t *testing.T) {
 	userID, orderID, transactionID := uuid.New(), uuid.New(), uuid.New()
-	wallet := out.WalletSnapshot{ID: uuid.New(), UserID: userID, Currency: "INR", AvailableBalance: 80000, ReservedBalance: 20000}
+	wallet := domain.Wallet{ID: uuid.New(), UserID: userID, Currency: "INR", AvailableBalance: 80000, ReservedBalance: 20000}
 	createdAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	repository := &walletRepositoryFake{
 		wallet: wallet, transaction: transactionID,
-		history: []out.TransactionRecord{{ID: transactionID, Type: "DEPOSIT", AmountPaise: 500, Status: "COMPLETED", CreatedAt: createdAt}},
+		history: []domain.WalletTransaction{{ID: transactionID, Type: domain.TransactionDeposit, Amount: 500, Status: domain.TransactionCompleted, CreatedAt: createdAt}},
 	}
 	useCase := NewWalletUseCase(repository)
 	ctx := context.Background()

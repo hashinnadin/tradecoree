@@ -2,29 +2,29 @@ package usecase
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/wallet/application/port/out"
+	"github.com/hashinnadin/TradeCore/services/wallet/domain"
 )
 
 var (
-	ErrUserIDRequired             = errors.New("user ID is required")
-	ErrInvalidWalletOrOrderID     = errors.New("user ID and order ID are required")
-	ErrInvalidAmount              = errors.New("amount must be greater than zero")
-	ErrInvalidReleaseAmount       = errors.New("release amount must be greater than zero")
-	ErrIdempotencyKeyRequired     = errors.New("idempotency key is required")
-	ErrWalletNotFound             = errors.New("wallet not found")
-	ErrInsufficientBalance        = errors.New("insufficient available balance")
-	ErrInsufficientReservedFunds  = errors.New("reserved balance is insufficient")
-	ErrIdempotencyKeyConflict     = errors.New("idempotency key already used for a different request")
-	ErrDuplicateOrderReservation  = errors.New("order already has a funds reservation")
-	ErrDuplicateSettlement        = errors.New("order has already been settled")
-	ErrReleaseExceedsReservation  = errors.New("release amount exceeds remaining reservation")
-	ErrReleasedExceedsReservation = errors.New("released amount exceeds reserved amount")
-	ErrBalanceOverflow            = errors.New("wallet balance overflow")
-	ErrReservedBalanceOverflow    = errors.New("reserved balance overflow")
+	ErrUserIDRequired             = domain.ErrUserIDRequired
+	ErrInvalidWalletOrOrderID     = domain.ErrInvalidWalletOrOrderID
+	ErrInvalidAmount              = domain.ErrInvalidAmount
+	ErrInvalidReleaseAmount       = domain.ErrInvalidReleaseAmount
+	ErrIdempotencyKeyRequired     = domain.ErrIdempotencyKeyRequired
+	ErrWalletNotFound             = domain.ErrWalletNotFound
+	ErrInsufficientBalance        = domain.ErrInsufficientBalance
+	ErrInsufficientReservedFunds  = domain.ErrInsufficientReservedFunds
+	ErrIdempotencyKeyConflict     = domain.ErrIdempotencyKeyConflict
+	ErrDuplicateOrderReservation  = domain.ErrDuplicateOrderReservation
+	ErrDuplicateSettlement        = domain.ErrDuplicateSettlement
+	ErrReleaseExceedsReservation  = domain.ErrReleaseExceedsReservation
+	ErrReleasedExceedsReservation = domain.ErrReleasedExceedsReservation
+	ErrBalanceOverflow            = domain.ErrBalanceOverflow
+	ErrReservedBalanceOverflow    = domain.ErrReservedBalanceOverflow
 )
 
 type WalletUseCase struct {
@@ -145,8 +145,8 @@ func (u *WalletUseCase) GetTransactionHistory(ctx context.Context, request GetTr
 	transactions := make([]TransactionResult, 0, len(records))
 	for _, record := range records {
 		transactions = append(transactions, TransactionResult{
-			ID: record.ID, Type: record.Type, AmountPaise: record.AmountPaise,
-			Status: record.Status, IdempotencyKey: record.IdempotencyKey,
+			ID: record.ID, Type: string(record.Type), AmountPaise: record.Amount,
+			Status: string(record.Status), IdempotencyKey: record.IdempotencyKey,
 			OrderID: record.OrderID, CreatedAt: record.CreatedAt,
 		})
 	}
@@ -219,7 +219,7 @@ func toFundsOperation(request ReserveFundsRequest) out.FundsOperation {
 	}
 }
 
-func walletResult(wallet out.WalletSnapshot) *WalletResult {
+func walletResult(wallet domain.Wallet) *WalletResult {
 	return &WalletResult{
 		ID: wallet.ID, UserID: wallet.UserID, Currency: wallet.Currency,
 		AvailableBalance: wallet.AvailableBalance, ReservedBalance: wallet.ReservedBalance,
