@@ -2,19 +2,19 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 )
 
 var (
-	ErrInvalidPartitionLease = errors.New("partition ID, owner ID, and positive lease are required")
-	ErrPartitionLeaseHeld    = errors.New("partition lease is held by another owner")
-	ErrPartitionLeaseLost    = errors.New("partition lease is expired or owned by another fencing token")
+	ErrInvalidPartitionLease = domain.ErrInvalidPartitionLease
+	ErrPartitionLeaseHeld    = domain.ErrPartitionLeaseHeld
+	ErrPartitionLeaseLost    = domain.ErrPartitionLeaseLost
 )
 
 type PartitionOwnershipRepository struct{ db *gorm.DB }

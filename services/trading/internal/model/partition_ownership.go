@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"time"
+
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
+)
 
 // PartitionOwnership stores the current lease and fencing generation for a
 // Matching Engine partition. OwnerID is nil while the partition is released.
@@ -17,8 +21,4 @@ func (PartitionOwnership) TableName() string { return "partition_ownership" }
 
 // ExecutionPartitionClaim identifies the owner authorized to persist an
 // execution for one symbol partition.
-type ExecutionPartitionClaim struct {
-	PartitionID  int
-	OwnerID      string
-	FencingToken int64
-}
+type ExecutionPartitionClaim = domain.ExecutionPartitionClaim

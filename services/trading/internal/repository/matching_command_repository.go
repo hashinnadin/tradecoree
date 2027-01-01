@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
+	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-var ErrMatchingCommandClaimLost = errors.New("matching command claim was lost")
+var ErrMatchingCommandClaimLost = domain.ErrMatchingCommandClaimLost
 var ErrMatchingCommandPartitionOwnershipLost = ErrPartitionLeaseLost
 
 var matchingCommandPartitionMapper = partition.NewDefaultMapper()

@@ -2,38 +2,35 @@ package service
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"math/big"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
+	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
+	compatpostgres "github.com/hashinnadin/TradeCore/services/trading/internal/compat/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 )
 
 const (
-	DefaultRecoveryBatchSize  = 100
+	DefaultRecoveryBatchSize  = usecase.DefaultRecoveryBatchSize
 	maxRecoveryFindingSamples = 100
 )
 
-var ErrRecoveryRepository = errors.New("order recovery repository failure")
+var ErrRecoveryRepository = usecase.ErrRecoveryRepository
 
-type RecoveryStore interface {
-	GetOrdersForRecovery(context.Context, time.Time, repository.RecoveryCursor, int) (repository.RecoveryOrderPage, error)
-}
-
-type RecoveryInconsistency string
+type RecoveryInconsistency = usecase.RecoveryInconsistency
 
 const (
-	RecoveryInvalidOrderQuantity       RecoveryInconsistency = "INVALID_ORDER_QUANTITY"
-	RecoveryInvalidFilledQuantity      RecoveryInconsistency = "INVALID_FILLED_QUANTITY"
-	RecoveryFillQuantityMismatch       RecoveryInconsistency = "FILL_QUANTITY_MISMATCH"
-	RecoveryInvalidFillAggregate       RecoveryInconsistency = "INVALID_FILL_AGGREGATE"
-	RecoveryActiveOrderFullyFilled     RecoveryInconsistency = "ACTIVE_ORDER_FULLY_FILLED"
-	RecoveryNonExecutableOrderHasFills RecoveryInconsistency = "NON_EXECUTABLE_ORDER_HAS_FILLS"
-	RecoveryOpenOrderHasFills          RecoveryInconsistency = "OPEN_ORDER_HAS_FILLS"
-	RecoveryPartialQuantityInvalid     RecoveryInconsistency = "PARTIAL_STATUS_QUANTITY_INCONSISTENT"
+	RecoveryInvalidOrderQuantity       = usecase.RecoveryInvalidOrderQuantity
+	RecoveryInvalidFilledQuantity      = usecase.RecoveryInvalidFilledQuantity
+	RecoveryFillQuantityMismatch       = usecase.RecoveryFillQuantityMismatch
+	RecoveryInvalidFillAggregate       = usecase.RecoveryInvalidFillAggregate
+	RecoveryActiveOrderFullyFilled     = usecase.RecoveryActiveOrderFullyFilled
+	RecoveryNonExecutableOrderHasFills = usecase.RecoveryNonExecutableOrderHasFills
+	RecoveryOpenOrderHasFills          = usecase.RecoveryOpenOrderHasFills
+	RecoveryPartialQuantityInvalid     = usecase.RecoveryPartialQuantityInvalid
 )
 
 type RecoveryFinding struct {
@@ -57,132 +54,40 @@ type RecoverySummary struct {
 	FindingsTruncated     bool
 }
 
+type RecoveryStore interface {
+	GetOrdersForRecovery(context.Context, time.Time, repository.RecoveryCursor, int) (repository.RecoveryOrderPage, error)
+}
+
 type RecoveryService struct {
-	orders    RecoveryStore
-	batchSize int
+	store   RecoveryStore
+	usecase *usecase.RecoveryUseCase
 }
 
-func NewRecoveryService(orders RecoveryStore, batchSize int) *RecoveryService {
-	if batchSize <= 0 {
-		batchSize = DefaultRecoveryBatchSize
-	}
-	if batchSize > repository.MaxRecoveryBatchSize {
-		batchSize = repository.MaxRecoveryBatchSize
-	}
-	return &RecoveryService{orders: orders, batchSize: batchSize}
+func NewRecoveryService(store RecoveryStore, batchSize int) *RecoveryService {
+	return &RecoveryService{store: store, usecase: usecase.NewRecoveryUseCase(compatpostgres.NewRecoveryStoreAdapter(store), batchSize)}
 }
 
-// Run performs a read-only scan. It never changes orders, creates fills, or
-// invokes execution or external service integrations.
-func (s *RecoveryService) Run(ctx context.Context) (summary RecoverySummary, err error) {
-	started := time.Now().UTC()
-	summary = RecoverySummary{
-		StartedAt:             started,
-		CountsByStatus:        make(map[model.OrderStatus]int64),
-		CountsByInconsistency: make(map[RecoveryInconsistency]int64),
-		Findings:              make([]RecoveryFinding, 0),
+func (s *RecoveryService) Run(ctx context.Context) (RecoverySummary, error) {
+	summary, err := s.usecase.Run(ctx)
+	result := RecoverySummary{
+		Cutoff: summary.Cutoff, StartedAt: summary.StartedAt, FinishedAt: summary.FinishedAt,
+		Duration: summary.Duration, ScannedOrders: summary.ScannedOrders, ConsistentOrders: summary.ConsistentOrders,
+		InconsistentOrders: summary.InconsistentOrders, CountsByStatus: make(map[model.OrderStatus]int64),
+		CountsByInconsistency: summary.CountsByInconsistency, ScanErrors: summary.ScanErrors,
+		FindingsTruncated: summary.FindingsTruncated, Findings: make([]RecoveryFinding, len(summary.Findings)),
 	}
-	defer func() {
-		summary.FinishedAt = time.Now().UTC()
-		summary.Duration = summary.FinishedAt.Sub(started)
-	}()
-
-	var cutoff time.Time
-	var cursor repository.RecoveryCursor
-	for {
-		page, pageErr := s.orders.GetOrdersForRecovery(ctx, cutoff, cursor, s.batchSize)
-		if pageErr != nil {
-			summary.ScanErrors++
-			return summary, fmt.Errorf("%w: load recovery page: %w", ErrRecoveryRepository, pageErr)
-		}
-		if cutoff.IsZero() {
-			cutoff = page.Cutoff
-			summary.Cutoff = page.Cutoff
-		}
-		if len(page.Orders) == 0 {
-			return summary, nil
-		}
-
-		for _, record := range page.Orders {
-			order := record.Order
-			if model.IsTerminalOrderStatus(order.Status) || !isRecoveryEligibleStatus(order.Status) {
-				continue
-			}
-			summary.ScannedOrders++
-			summary.CountsByStatus[order.Status]++
-			inconsistencies := classifyRecoveryRecord(record)
-			if len(inconsistencies) == 0 {
-				summary.ConsistentOrders++
-				continue
-			}
-			summary.InconsistentOrders++
-			for _, inconsistency := range inconsistencies {
-				summary.CountsByInconsistency[inconsistency]++
-			}
-			if len(summary.Findings) < maxRecoveryFindingSamples {
-				summary.Findings = append(summary.Findings, RecoveryFinding{
-					OrderID:         order.ID,
-					Status:          order.Status,
-					Inconsistencies: inconsistencies,
-				})
-			} else {
-				summary.FindingsTruncated = true
-			}
-		}
-
-		last := page.Orders[len(page.Orders)-1].Order
-		cursor = repository.RecoveryCursor{CreatedAt: last.CreatedAt, ID: last.ID, HasValue: true}
-		if len(page.Orders) < s.batchSize {
-			return summary, nil
-		}
+	for status, count := range summary.CountsByStatus {
+		result.CountsByStatus[model.OrderStatus(status)] = count
 	}
+	for i, finding := range summary.Findings {
+		result.Findings[i] = RecoveryFinding{OrderID: finding.OrderID, Status: model.OrderStatus(finding.Status), Inconsistencies: finding.Inconsistencies}
+	}
+	return result, err
 }
 
 func isRecoveryEligibleStatus(status model.OrderStatus) bool {
-	switch status {
-	case model.OrderStatusPending, model.OrderStatusReserved, model.OrderStatusOpen, model.OrderStatusPartiallyFilled:
-		return true
-	default:
-		return false
-	}
+	return usecase.IsRecoveryEligibleStatus(domain.OrderStatus(status))
 }
-
 func classifyRecoveryRecord(record repository.RecoveryOrderRecord) []RecoveryInconsistency {
-	order := record.Order
-	findings := make([]RecoveryInconsistency, 0, 3)
-	if order.Quantity <= 0 {
-		findings = append(findings, RecoveryInvalidOrderQuantity)
-	}
-	if order.FilledQuantity < 0 || order.FilledQuantity > order.Quantity {
-		findings = append(findings, RecoveryInvalidFilledQuantity)
-	}
-
-	fillTotal, ok := new(big.Int).SetString(record.FillQuantity, 10)
-	if !ok || fillTotal.Sign() < 0 {
-		findings = append(findings, RecoveryInvalidFillAggregate)
-		fillTotal = new(big.Int)
-	}
-	orderFilled := big.NewInt(order.FilledQuantity)
-	if fillTotal.Cmp(orderFilled) != 0 {
-		findings = append(findings, RecoveryFillQuantityMismatch)
-	}
-
-	if order.Quantity > 0 && order.FilledQuantity == order.Quantity {
-		findings = append(findings, RecoveryActiveOrderFullyFilled)
-	}
-	switch order.Status {
-	case model.OrderStatusPending, model.OrderStatusReserved:
-		if order.FilledQuantity != 0 || fillTotal.Sign() != 0 || record.FillCount != 0 {
-			findings = append(findings, RecoveryNonExecutableOrderHasFills)
-		}
-	case model.OrderStatusOpen:
-		if order.FilledQuantity != 0 || fillTotal.Sign() != 0 || record.FillCount != 0 {
-			findings = append(findings, RecoveryOpenOrderHasFills)
-		}
-	case model.OrderStatusPartiallyFilled:
-		if order.FilledQuantity <= 0 || order.FilledQuantity >= order.Quantity {
-			findings = append(findings, RecoveryPartialQuantityInvalid)
-		}
-	}
-	return findings
+	return usecase.ClassifyRecoveryRecord(out.RecoveryOrderRecord{Order: compatpostgres.ToDomainOrder(record.Order), FillQuantity: record.FillQuantity, FillCount: record.FillCount})
 }

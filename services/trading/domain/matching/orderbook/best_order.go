@@ -3,7 +3,7 @@ package orderbook
 import (
 	"errors"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 var ErrOrderBookEmpty = errors.New("order book has no orders on requested side")

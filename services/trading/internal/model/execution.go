@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"gorm.io/gorm"
 )
 
@@ -30,27 +31,27 @@ func (e *ExecutionEvent) BeforeCreate(tx *gorm.DB) error {
 
 func (ExecutionEvent) TableName() string { return "execution_events" }
 
-type SettlementTarget string
+type SettlementTarget = domain.SettlementTarget
 
 const (
-	SettlementTargetWallet    SettlementTarget = "WALLET"
-	SettlementTargetPortfolio SettlementTarget = "PORTFOLIO"
+	SettlementTargetWallet    = domain.SettlementTargetWallet
+	SettlementTargetPortfolio = domain.SettlementTargetPortfolio
 )
 
-type SettlementOperationType string
+type SettlementOperationType = domain.SettlementOperationType
 
 const (
-	SettlementOperationBuy  SettlementOperationType = "BUY_SETTLEMENT"
-	SettlementOperationSell SettlementOperationType = "SELL_SETTLEMENT"
+	SettlementOperationBuy  = domain.SettlementOperationBuy
+	SettlementOperationSell = domain.SettlementOperationSell
 )
 
-type SettlementOperationStatus string
+type SettlementOperationStatus = domain.SettlementOperationStatus
 
 const (
-	SettlementOperationPending          SettlementOperationStatus = "PENDING"
-	SettlementOperationProcessing       SettlementOperationStatus = "PROCESSING"
-	SettlementOperationSucceeded        SettlementOperationStatus = "SUCCEEDED"
-	SettlementOperationPermanentFailure SettlementOperationStatus = "PERMANENT_FAILURE"
+	SettlementOperationPending          = domain.SettlementOperationPending
+	SettlementOperationProcessing       = domain.SettlementOperationProcessing
+	SettlementOperationSucceeded        = domain.SettlementOperationSucceeded
+	SettlementOperationPermanentFailure = domain.SettlementOperationPermanentFailure
 )
 
 // ExecutionSettlementOperation is a durable outbox item for one trade leg and

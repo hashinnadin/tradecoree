@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"sort"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 var ErrOrderNotFound = errors.New("order not found in order book")

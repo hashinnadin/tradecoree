@@ -8,10 +8,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -21,39 +20,39 @@ import (
 )
 
 type fakeOrderOperations struct {
-	order       *model.Order
-	orders      []model.Order
+	order       *domain.Order
+	orders      []domain.Order
 	err         error
 	called      string
 	userID      uuid.UUID
 	orderID     uuid.UUID
-	createReq   service.CreateOrderRequest
-	historyReq  service.GetOrderHistoryRequest
-	modifyReq   service.ModifyOrderRequest
+	createReq   usecase.CreateOrderRequest
+	historyReq  usecase.GetOrderHistoryRequest
+	modifyReq   usecase.ModifyOrderRequest
 	expectedVer int64
 }
 
-func (f *fakeOrderOperations) CreateOrder(_ context.Context, request service.CreateOrderRequest) (*model.Order, error) {
+func (f *fakeOrderOperations) CreateOrder(_ context.Context, request usecase.CreateOrderRequest) (*domain.Order, error) {
 	f.called, f.userID, f.createReq = "create", request.UserID, request
 	return f.order, f.err
 }
 
-func (f *fakeOrderOperations) GetOrder(_ context.Context, userID, orderID uuid.UUID) (*model.Order, error) {
+func (f *fakeOrderOperations) GetOrder(_ context.Context, userID, orderID uuid.UUID) (*domain.Order, error) {
 	f.called, f.userID, f.orderID = "get", userID, orderID
 	return f.order, f.err
 }
 
-func (f *fakeOrderOperations) GetOrderHistory(_ context.Context, userID uuid.UUID, request service.GetOrderHistoryRequest) ([]model.Order, error) {
+func (f *fakeOrderOperations) GetOrderHistory(_ context.Context, userID uuid.UUID, request usecase.GetOrderHistoryRequest) ([]domain.Order, error) {
 	f.called, f.userID, f.historyReq = "history", userID, request
 	return f.orders, f.err
 }
 
-func (f *fakeOrderOperations) ModifyOrder(_ context.Context, userID, orderID uuid.UUID, version int64, request service.ModifyOrderRequest) (*model.Order, error) {
+func (f *fakeOrderOperations) ModifyOrder(_ context.Context, userID, orderID uuid.UUID, version int64, request usecase.ModifyOrderRequest) (*domain.Order, error) {
 	f.called, f.userID, f.orderID, f.expectedVer, f.modifyReq = "modify", userID, orderID, version, request
 	return f.order, f.err
 }
 
-func (f *fakeOrderOperations) CancelOrder(_ context.Context, userID, orderID uuid.UUID) (*model.Order, error) {
+func (f *fakeOrderOperations) CancelOrder(_ context.Context, userID, orderID uuid.UUID) (*domain.Order, error) {
 	f.called, f.userID, f.orderID = "cancel", userID, orderID
 	return f.order, f.err
 }
@@ -73,8 +72,8 @@ func TestTradingGRPCServerCreateOrderMapsRequestAndIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrder() error = %v", err)
 	}
-	if fake.called != "create" || fake.createReq.UserID != userID || fake.createReq.Side != model.OrderSideBuy ||
-		fake.createReq.Type != model.OrderTypeLimit || fake.createReq.TimeInForce != model.TimeInForceGTD ||
+	if fake.called != "create" || fake.createReq.UserID != userID || fake.createReq.Side != domain.OrderSideBuy ||
+		fake.createReq.Type != domain.OrderTypeLimit || fake.createReq.TimeInForce != domain.TimeInForceGTD ||
 		fake.createReq.LimitPricePaise == nil || *fake.createReq.LimitPricePaise != limitPrice || fake.createReq.ExpireAt == nil {
 		t.Fatalf("CreateOrder() service request was not mapped correctly: %+v", fake.createReq)
 	}
@@ -155,7 +154,7 @@ func TestTradingGRPCServerHistoryMapsFiltersAndRejectsUnknownEnums(t *testing.T)
 	userID := uuid.New()
 	start := "2026-01-01T00:00:00Z"
 	end := "2026-01-31T23:59:59Z"
-	fake := &fakeOrderOperations{orders: []model.Order{*testOrder(userID)}}
+	fake := &fakeOrderOperations{orders: []domain.Order{*testOrder(userID)}}
 	server := NewTradingGRPCServer(fake)
 	response, err := server.GetOrderHistory(tradingUserContext(userID), &tradingv1.GetOrderHistoryRequest{
 		Status: tradingv1.OrderStatus_ORDER_STATUS_EXPIRED, Symbol: "INFY",
@@ -165,8 +164,8 @@ func TestTradingGRPCServerHistoryMapsFiltersAndRejectsUnknownEnums(t *testing.T)
 	if err != nil {
 		t.Fatalf("GetOrderHistory() error = %v", err)
 	}
-	if fake.historyReq.Status != model.OrderStatusExpired || fake.historyReq.Side != model.OrderSideSell ||
-		fake.historyReq.Type != model.OrderTypeMarket || fake.historyReq.StartDate == nil || fake.historyReq.EndDate == nil ||
+	if fake.historyReq.Status != domain.OrderStatusExpired || fake.historyReq.Side != domain.OrderSideSell ||
+		fake.historyReq.Type != domain.OrderTypeMarket || fake.historyReq.StartDate == nil || fake.historyReq.EndDate == nil ||
 		fake.historyReq.Limit != 10 || fake.historyReq.Offset != 20 || len(response.GetOrders()) != 1 {
 		t.Fatalf("history filters or response mapped incorrectly: request=%+v response=%+v", fake.historyReq, response)
 	}
@@ -198,11 +197,11 @@ func TestTradingGRPCErrorMapping(t *testing.T) {
 		err  error
 		want codes.Code
 	}{
-		{name: "invalid argument", err: service.ErrInvalidOrderInput, want: codes.InvalidArgument},
-		{name: "idempotency conflict", err: service.ErrIdempotencyConflict, want: codes.AlreadyExists},
-		{name: "not found", err: service.ErrOrderNotFound, want: codes.NotFound},
+		{name: "invalid argument", err: usecase.ErrInvalidOrderInput, want: codes.InvalidArgument},
+		{name: "idempotency conflict", err: usecase.ErrIdempotencyConflict, want: codes.AlreadyExists},
+		{name: "not found", err: usecase.ErrOrderNotFound, want: codes.NotFound},
 		{name: "permission denied", err: status.Error(codes.PermissionDenied, "denied"), want: codes.PermissionDenied},
-		{name: "failed precondition", err: service.ErrOrderCancellationNotAllowed, want: codes.FailedPrecondition},
+		{name: "failed precondition", err: usecase.ErrOrderCancellationNotAllowed, want: codes.FailedPrecondition},
 		{name: "unknown internal", err: errors.New("database unavailable"), want: codes.Internal},
 	}
 	for _, test := range tests {
@@ -212,7 +211,7 @@ func TestTradingGRPCErrorMapping(t *testing.T) {
 			}
 		})
 	}
-	if got := status.Code(toTradingGRPCError(repository.ErrOrderVersionConflict)); got != codes.FailedPrecondition {
+	if got := status.Code(toTradingGRPCError(domain.ErrOrderVersionConflict)); got != codes.FailedPrecondition {
 		t.Fatalf("version conflict code = %s, want FailedPrecondition", got)
 	}
 }
@@ -221,11 +220,11 @@ func tradingUserContext(userID uuid.UUID) context.Context {
 	return metadata.NewIncomingContext(context.Background(), metadata.Pairs("user-id", userID.String()))
 }
 
-func testOrder(userID uuid.UUID) *model.Order {
+func testOrder(userID uuid.UUID) *domain.Order {
 	now := time.Now().UTC()
-	return &model.Order{
-		ID: uuid.New(), UserID: userID, Symbol: "INFY", Side: model.OrderSideBuy,
-		Type: model.OrderTypeLimit, Status: model.OrderStatusPending, Quantity: 10,
-		TimeInForce: model.TimeInForceGTC, CreatedAt: now, UpdatedAt: now, Version: 1,
+	return &domain.Order{
+		ID: uuid.New(), UserID: userID, Symbol: "INFY", Side: domain.OrderSideBuy,
+		Type: domain.OrderTypeLimit, Status: domain.OrderStatusPending, Quantity: 10,
+		TimeInForce: domain.TimeInForceGTC, CreatedAt: now, UpdatedAt: now, Version: 1,
 	}
 }

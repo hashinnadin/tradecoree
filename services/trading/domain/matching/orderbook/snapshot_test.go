@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 func TestGetSnapshotReturnsEmptySidesForEmptyBook(t *testing.T) {

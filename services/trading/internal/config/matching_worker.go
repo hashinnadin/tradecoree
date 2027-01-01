@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
+	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
 )
 
 const (

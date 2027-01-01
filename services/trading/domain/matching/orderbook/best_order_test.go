@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 func TestGetBestBuyAndSellOnEmptyBook(t *testing.T) {

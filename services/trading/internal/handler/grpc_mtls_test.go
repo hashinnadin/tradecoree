@@ -17,10 +17,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -161,40 +161,40 @@ func startTradingMTLSServer(
 }
 
 type mtlsOrderOperations struct {
-	order  *model.Order
+	order  *domain.Order
 	called string
 	userID uuid.UUID
 }
 
-func (f *mtlsOrderOperations) CreateOrder(_ context.Context, request service.CreateOrderRequest) (*model.Order, error) {
+func (f *mtlsOrderOperations) CreateOrder(_ context.Context, request usecase.CreateOrderRequest) (*domain.Order, error) {
 	f.called, f.userID = "create", request.UserID
 	return f.order, nil
 }
 
-func (f *mtlsOrderOperations) GetOrder(_ context.Context, userID, _ uuid.UUID) (*model.Order, error) {
+func (f *mtlsOrderOperations) GetOrder(_ context.Context, userID, _ uuid.UUID) (*domain.Order, error) {
 	f.called, f.userID = "get", userID
 	return f.order, nil
 }
 
-func (f *mtlsOrderOperations) GetOrderHistory(_ context.Context, userID uuid.UUID, _ service.GetOrderHistoryRequest) ([]model.Order, error) {
+func (f *mtlsOrderOperations) GetOrderHistory(_ context.Context, userID uuid.UUID, _ usecase.GetOrderHistoryRequest) ([]domain.Order, error) {
 	f.called, f.userID = "history", userID
 	return nil, nil
 }
 
-func (f *mtlsOrderOperations) ModifyOrder(_ context.Context, userID, _ uuid.UUID, _ int64, _ service.ModifyOrderRequest) (*model.Order, error) {
+func (f *mtlsOrderOperations) ModifyOrder(_ context.Context, userID, _ uuid.UUID, _ int64, _ usecase.ModifyOrderRequest) (*domain.Order, error) {
 	f.called, f.userID = "modify", userID
 	return f.order, nil
 }
 
-func (f *mtlsOrderOperations) CancelOrder(_ context.Context, userID, _ uuid.UUID) (*model.Order, error) {
+func (f *mtlsOrderOperations) CancelOrder(_ context.Context, userID, _ uuid.UUID) (*domain.Order, error) {
 	f.called, f.userID = "cancel", userID
 	return f.order, nil
 }
 
-func mtlsTestOrder(userID uuid.UUID) *model.Order {
-	return &model.Order{
-		ID: uuid.New(), UserID: userID, Symbol: "TEST", Side: model.OrderSideBuy,
-		Type: model.OrderTypeMarket, Status: model.OrderStatusPending, Quantity: 1, Version: 1,
+func mtlsTestOrder(userID uuid.UUID) *domain.Order {
+	return &domain.Order{
+		ID: uuid.New(), UserID: userID, Symbol: "TEST", Side: domain.OrderSideBuy,
+		Type: domain.OrderTypeMarket, Status: domain.OrderStatusPending, Quantity: 1, Version: 1,
 	}
 }
 

@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 )
 
 var errExpiryWorkerAlreadyStarted = errors.New("order expiry worker already started")
@@ -24,7 +24,7 @@ func loadTradingStartupConfig() (tradingStartupConfig, error) {
 }
 
 type orderRecoveryRunner interface {
-	Run(context.Context) (service.RecoverySummary, error)
+	Run(context.Context) (usecase.RecoverySummary, error)
 }
 
 type expiryWorkerStarter interface {
@@ -45,8 +45,8 @@ func runRecoveryBeforeExpiry(
 	ctx context.Context,
 	recovery orderRecoveryRunner,
 	expiry expiryWorkerStarter,
-	report func(service.RecoverySummary),
-) (service.RecoverySummary, error) {
+	report func(usecase.RecoverySummary),
+) (usecase.RecoverySummary, error) {
 	return runRecoveryBeforeAllWorkers(ctx, recovery, expiry, nil, nil, report)
 }
 
@@ -55,8 +55,8 @@ func runRecoveryBeforeWorkers(
 	recovery orderRecoveryRunner,
 	expiry expiryWorkerStarter,
 	wallet walletOperationWorkerStarter,
-	report func(service.RecoverySummary),
-) (service.RecoverySummary, error) {
+	report func(usecase.RecoverySummary),
+) (usecase.RecoverySummary, error) {
 	return runRecoveryBeforeAllWorkers(ctx, recovery, expiry, wallet, nil, report)
 }
 
@@ -66,8 +66,8 @@ func runRecoveryBeforeAllWorkers(
 	expiry expiryWorkerStarter,
 	wallet walletOperationWorkerStarter,
 	portfolio portfolioOperationWorkerStarter,
-	report func(service.RecoverySummary),
-) (service.RecoverySummary, error) {
+	report func(usecase.RecoverySummary),
+) (usecase.RecoverySummary, error) {
 	summary, err := recovery.Run(ctx)
 	if report != nil {
 		report(summary)

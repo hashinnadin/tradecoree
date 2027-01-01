@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/orderbook"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
+	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/orderbook"
 )
 
 func TestNewEngineInitializesOrderBookRegistry(t *testing.T) {

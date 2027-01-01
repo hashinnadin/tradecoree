@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -92,7 +93,7 @@ func (r *WalletOperationRepository) Retry(ctx context.Context, operation *model.
 	return nil
 }
 
-var ErrWalletOperationClaimLost = errors.New("wallet operation claim was lost")
+var ErrWalletOperationClaimLost = domain.ErrWalletOperationClaimLost
 
 func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, operation *model.WalletOperation) error {
 	if operation == nil || operation.ClaimToken == nil || operation.Type != model.WalletOperationReserve {

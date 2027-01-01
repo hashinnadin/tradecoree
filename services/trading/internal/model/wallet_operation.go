@@ -4,24 +4,25 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"gorm.io/gorm"
 )
 
-type WalletOperationType string
+type WalletOperationType = domain.WalletOperationType
 
 const (
-	WalletOperationReserve WalletOperationType = "RESERVE"
-	WalletOperationRelease WalletOperationType = "RELEASE"
+	WalletOperationReserve = domain.WalletOperationReserve
+	WalletOperationRelease = domain.WalletOperationRelease
 )
 
-type WalletOperationStatus string
+type WalletOperationStatus = domain.WalletOperationStatus
 
 const (
-	WalletOperationPending          WalletOperationStatus = "PENDING"
-	WalletOperationProcessing       WalletOperationStatus = "PROCESSING"
-	WalletOperationSucceeded        WalletOperationStatus = "SUCCEEDED"
-	WalletOperationPermanentFailure WalletOperationStatus = "PERMANENT_FAILURE"
-	WalletOperationCancelled        WalletOperationStatus = "CANCELLED"
+	WalletOperationPending          = domain.WalletOperationPending
+	WalletOperationProcessing       = domain.WalletOperationProcessing
+	WalletOperationSucceeded        = domain.WalletOperationSucceeded
+	WalletOperationPermanentFailure = domain.WalletOperationPermanentFailure
+	WalletOperationCancelled        = domain.WalletOperationCancelled
 )
 
 // WalletOperation is a durable outbox command sent to Wallet. It remains in

@@ -1,40 +1,38 @@
 package model
 
-// OrderSide identifies whether an order buys or sells an instrument.
-type OrderSide string
+import "github.com/hashinnadin/TradeCore/services/trading/domain"
+
+type OrderSide = domain.OrderSide
 
 const (
-	OrderSideBuy  OrderSide = "BUY"
-	OrderSideSell OrderSide = "SELL"
+	OrderSideBuy  = domain.OrderSideBuy
+	OrderSideSell = domain.OrderSideSell
 )
 
-// OrderType identifies how an order is priced for execution.
-type OrderType string
+type OrderType = domain.OrderType
 
 const (
-	OrderTypeMarket OrderType = "MARKET"
-	OrderTypeLimit  OrderType = "LIMIT"
+	OrderTypeMarket = domain.OrderTypeMarket
+	OrderTypeLimit  = domain.OrderTypeLimit
 )
 
-// OrderStatus describes an order's place in its lifecycle.
-type OrderStatus string
+type OrderStatus = domain.OrderStatus
 
 const (
-	OrderStatusPending         OrderStatus = "PENDING"
-	OrderStatusReserved        OrderStatus = "RESERVED"
-	OrderStatusOpen            OrderStatus = "OPEN"
-	OrderStatusPartiallyFilled OrderStatus = "PARTIALLY_FILLED"
-	OrderStatusFilled          OrderStatus = "FILLED"
-	OrderStatusCancelled       OrderStatus = "CANCELLED"
-	OrderStatusRejected        OrderStatus = "REJECTED"
-	OrderStatusExpired         OrderStatus = "EXPIRED"
+	OrderStatusPending         = domain.OrderStatusPending
+	OrderStatusReserved        = domain.OrderStatusReserved
+	OrderStatusOpen            = domain.OrderStatusOpen
+	OrderStatusPartiallyFilled = domain.OrderStatusPartiallyFilled
+	OrderStatusFilled          = domain.OrderStatusFilled
+	OrderStatusCancelled       = domain.OrderStatusCancelled
+	OrderStatusRejected        = domain.OrderStatusRejected
+	OrderStatusExpired         = domain.OrderStatusExpired
 )
 
-// TimeInForce controls how long an order remains eligible for processing.
-type TimeInForce string
+type TimeInForce = domain.TimeInForce
 
 const (
-	TimeInForceDay TimeInForce = "DAY"
-	TimeInForceGTC TimeInForce = "GTC"
-	TimeInForceGTD TimeInForce = "GTD"
+	TimeInForceDay = domain.TimeInForceDay
+	TimeInForceGTC = domain.TimeInForceGTC
+	TimeInForceGTD = domain.TimeInForceGTD
 )

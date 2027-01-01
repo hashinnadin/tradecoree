@@ -1,6 +1,6 @@
 package orderbook
 
-import matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+import matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 
 // Snapshot contains copies of active orders in price-time priority order.
 type Snapshot struct {

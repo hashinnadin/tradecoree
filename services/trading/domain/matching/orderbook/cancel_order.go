@@ -3,7 +3,7 @@ package orderbook
 import (
 	"fmt"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 // CancelOrder removes an order from the book and returns its current state.

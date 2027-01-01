@@ -8,7 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
+	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -16,10 +17,10 @@ import (
 )
 
 var (
-	ErrDuplicateOrderIdempotencyKey = errors.New("order idempotency key already exists for user")
-	ErrDuplicateExecutionID         = errors.New("execution ID already exists with different details")
-	ErrOrderVersionConflict         = errors.New("order was updated by another operation")
-	ErrOrderExpired                 = errors.New("order expired before status transition")
+	ErrDuplicateOrderIdempotencyKey = domain.ErrDuplicateOrderIdempotencyKey
+	ErrDuplicateExecutionID         = domain.ErrDuplicateExecutionID
+	ErrOrderVersionConflict         = domain.ErrOrderVersionConflict
+	ErrOrderExpired                 = domain.ErrOrderExpired
 )
 
 const orderIdempotencyConstraint = "uq_orders_user_idempotency"

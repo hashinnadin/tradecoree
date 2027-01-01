@@ -4,7 +4,7 @@ import (
 	"sort"
 	"sync"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 // PriceLevel keeps orders at one price in arrival order.

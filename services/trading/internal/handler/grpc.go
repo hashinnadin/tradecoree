@@ -7,25 +7,23 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"gorm.io/gorm"
 )
 
 type orderOperations interface {
-	CreateOrder(context.Context, service.CreateOrderRequest) (*model.Order, error)
-	GetOrder(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
-	GetOrderHistory(context.Context, uuid.UUID, service.GetOrderHistoryRequest) ([]model.Order, error)
-	ModifyOrder(context.Context, uuid.UUID, uuid.UUID, int64, service.ModifyOrderRequest) (*model.Order, error)
-	CancelOrder(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
+	CreateOrder(context.Context, usecase.CreateOrderRequest) (*domain.Order, error)
+	GetOrder(context.Context, uuid.UUID, uuid.UUID) (*domain.Order, error)
+	GetOrderHistory(context.Context, uuid.UUID, usecase.GetOrderHistoryRequest) ([]domain.Order, error)
+	ModifyOrder(context.Context, uuid.UUID, uuid.UUID, int64, usecase.ModifyOrderRequest) (*domain.Order, error)
+	CancelOrder(context.Context, uuid.UUID, uuid.UUID) (*domain.Order, error)
 }
 
-// TradingGRPCServer adapts the transport contract to the existing OrderService.
+// TradingGRPCServer maps the transport contract to application use cases.
 // It trusts user-id metadata only from the authenticated internal caller.
 type TradingGRPCServer struct {
 	tradingv1.UnimplementedTradingServiceServer
@@ -59,7 +57,7 @@ func (s *TradingGRPCServer) CreateOrder(
 		}
 		expireAt = &parsed
 	}
-	order, err := s.orders.CreateOrder(ctx, service.CreateOrderRequest{
+	order, err := s.orders.CreateOrder(ctx, usecase.CreateOrderRequest{
 		UserID:          userID,
 		IdempotencyKey:  req.GetIdempotencyKey(),
 		Symbol:          req.GetSymbol(),
@@ -129,7 +127,7 @@ func (s *TradingGRPCServer) GetOrderHistory(
 	if err != nil {
 		return nil, err
 	}
-	orders, err := s.orders.GetOrderHistory(ctx, userID, service.GetOrderHistoryRequest{
+	orders, err := s.orders.GetOrderHistory(ctx, userID, usecase.GetOrderHistoryRequest{
 		Status: statusFilter, Symbol: req.GetSymbol(), Side: side, Type: typeFilter,
 		StartDate: startDate, EndDate: endDate, Limit: int(req.GetLimit()), Offset: int(req.GetOffset()),
 	})
@@ -158,7 +156,7 @@ func (s *TradingGRPCServer) ModifyOrder(
 	if err != nil {
 		return nil, err
 	}
-	order, err := s.orders.ModifyOrder(ctx, userID, orderID, req.GetExpectedVersion(), service.ModifyOrderRequest{
+	order, err := s.orders.ModifyOrder(ctx, userID, orderID, req.GetExpectedVersion(), usecase.ModifyOrderRequest{
 		Quantity: req.Quantity, LimitPricePaise: req.LimitPricePaise,
 	})
 	if err != nil {
@@ -232,26 +230,26 @@ func toTradingGRPCError(err error) error {
 		return status.Error(codes.PermissionDenied, "trading operation is not permitted")
 	}
 	switch {
-	case errors.Is(err, service.ErrInvalidOrderInput),
-		errors.Is(err, service.ErrInvalidOrderHistory),
-		errors.Is(err, service.ErrInvalidOrderModification):
+	case errors.Is(err, usecase.ErrInvalidOrderInput),
+		errors.Is(err, usecase.ErrInvalidOrderHistory),
+		errors.Is(err, usecase.ErrInvalidOrderModification):
 		return status.Error(codes.InvalidArgument, err.Error())
-	case errors.Is(err, service.ErrIdempotencyConflict),
-		errors.Is(err, repository.ErrDuplicateOrderIdempotencyKey):
+	case errors.Is(err, usecase.ErrIdempotencyConflict),
+		errors.Is(err, domain.ErrDuplicateOrderIdempotencyKey):
 		return status.Error(codes.AlreadyExists, "idempotency key conflicts with an existing order")
-	case errors.Is(err, service.ErrOrderNotFound), errors.Is(err, gorm.ErrRecordNotFound):
+	case errors.Is(err, usecase.ErrOrderNotFound), errors.Is(err, domain.ErrNotFound):
 		// Preserve user isolation: a different user's order is indistinguishable
 		// from an order that does not exist.
 		return status.Error(codes.NotFound, "order not found")
-	case errors.Is(err, service.ErrOrderCancellationNotAllowed),
-		errors.Is(err, service.ErrOrderCancellationConflict),
-		errors.Is(err, service.ErrOrderModificationNotAllowed),
-		errors.Is(err, service.ErrOrderModificationConflict),
-		errors.Is(err, service.ErrOrderTransitionConflict),
-		errors.Is(err, service.ErrOrderNotExecutable),
-		errors.Is(err, service.ErrOrderExpired),
-		errors.Is(err, model.ErrInvalidOrderStatusTransition),
-		errors.Is(err, repository.ErrOrderVersionConflict):
+	case errors.Is(err, usecase.ErrOrderCancellationNotAllowed),
+		errors.Is(err, usecase.ErrOrderCancellationConflict),
+		errors.Is(err, usecase.ErrOrderModificationNotAllowed),
+		errors.Is(err, usecase.ErrOrderModificationConflict),
+		errors.Is(err, usecase.ErrOrderTransitionConflict),
+		errors.Is(err, usecase.ErrOrderNotExecutable),
+		errors.Is(err, usecase.ErrOrderExpired),
+		errors.Is(err, domain.ErrInvalidOrderStatusTransition),
+		errors.Is(err, domain.ErrOrderVersionConflict):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	default:
 		log.Printf("Trading gRPC operation failed: %v", err)
@@ -259,7 +257,7 @@ func toTradingGRPCError(err error) error {
 	}
 }
 
-func orderResponse(order *model.Order) *tradingv1.OrderResponse {
+func orderResponse(order *domain.Order) *tradingv1.OrderResponse {
 	response := &tradingv1.OrderResponse{
 		OrderId: order.ID.String(), Symbol: order.Symbol,
 		Side: toProtoOrderSide(order.Side), Type: toProtoOrderType(order.Type),
@@ -294,18 +292,18 @@ func formatTimestamp(value time.Time) string {
 	return value.UTC().Format(time.RFC3339Nano)
 }
 
-func toModelOrderSide(value tradingv1.OrderSide) model.OrderSide {
+func toModelOrderSide(value tradingv1.OrderSide) domain.OrderSide {
 	switch value {
 	case tradingv1.OrderSide_ORDER_SIDE_BUY:
-		return model.OrderSideBuy
+		return domain.OrderSideBuy
 	case tradingv1.OrderSide_ORDER_SIDE_SELL:
-		return model.OrderSideSell
+		return domain.OrderSideSell
 	default:
 		return ""
 	}
 }
 
-func toModelOrderSideFilter(value tradingv1.OrderSide) (model.OrderSide, bool) {
+func toModelOrderSideFilter(value tradingv1.OrderSide) (domain.OrderSide, bool) {
 	if value == tradingv1.OrderSide_ORDER_SIDE_UNSPECIFIED {
 		return "", true
 	}
@@ -313,18 +311,18 @@ func toModelOrderSideFilter(value tradingv1.OrderSide) (model.OrderSide, bool) {
 	return side, side != ""
 }
 
-func toModelOrderType(value tradingv1.OrderType) model.OrderType {
+func toModelOrderType(value tradingv1.OrderType) domain.OrderType {
 	switch value {
 	case tradingv1.OrderType_ORDER_TYPE_MARKET:
-		return model.OrderTypeMarket
+		return domain.OrderTypeMarket
 	case tradingv1.OrderType_ORDER_TYPE_LIMIT:
-		return model.OrderTypeLimit
+		return domain.OrderTypeLimit
 	default:
 		return ""
 	}
 }
 
-func toModelOrderTypeFilter(value tradingv1.OrderType) (model.OrderType, bool) {
+func toModelOrderTypeFilter(value tradingv1.OrderType) (domain.OrderType, bool) {
 	if value == tradingv1.OrderType_ORDER_TYPE_UNSPECIFIED {
 		return "", true
 	}
@@ -332,85 +330,85 @@ func toModelOrderTypeFilter(value tradingv1.OrderType) (model.OrderType, bool) {
 	return typeValue, typeValue != ""
 }
 
-func toModelOrderStatus(value tradingv1.OrderStatus) (model.OrderStatus, bool) {
+func toModelOrderStatus(value tradingv1.OrderStatus) (domain.OrderStatus, bool) {
 	switch value {
 	case tradingv1.OrderStatus_ORDER_STATUS_UNSPECIFIED:
 		return "", true
 	case tradingv1.OrderStatus_ORDER_STATUS_PENDING:
-		return model.OrderStatusPending, true
+		return domain.OrderStatusPending, true
 	case tradingv1.OrderStatus_ORDER_STATUS_RESERVED:
-		return model.OrderStatusReserved, true
+		return domain.OrderStatusReserved, true
 	case tradingv1.OrderStatus_ORDER_STATUS_OPEN:
-		return model.OrderStatusOpen, true
+		return domain.OrderStatusOpen, true
 	case tradingv1.OrderStatus_ORDER_STATUS_PARTIALLY_FILLED:
-		return model.OrderStatusPartiallyFilled, true
+		return domain.OrderStatusPartiallyFilled, true
 	case tradingv1.OrderStatus_ORDER_STATUS_FILLED:
-		return model.OrderStatusFilled, true
+		return domain.OrderStatusFilled, true
 	case tradingv1.OrderStatus_ORDER_STATUS_CANCELLED:
-		return model.OrderStatusCancelled, true
+		return domain.OrderStatusCancelled, true
 	case tradingv1.OrderStatus_ORDER_STATUS_REJECTED:
-		return model.OrderStatusRejected, true
+		return domain.OrderStatusRejected, true
 	case tradingv1.OrderStatus_ORDER_STATUS_EXPIRED:
-		return model.OrderStatusExpired, true
+		return domain.OrderStatusExpired, true
 	default:
 		return "", false
 	}
 }
 
-func toModelTimeInForce(value tradingv1.TimeInForce) (model.TimeInForce, bool) {
+func toModelTimeInForce(value tradingv1.TimeInForce) (domain.TimeInForce, bool) {
 	switch value {
 	case tradingv1.TimeInForce_TIME_IN_FORCE_UNSPECIFIED:
 		return "", true
 	case tradingv1.TimeInForce_TIME_IN_FORCE_DAY:
-		return model.TimeInForceDay, true
+		return domain.TimeInForceDay, true
 	case tradingv1.TimeInForce_TIME_IN_FORCE_GTC:
-		return model.TimeInForceGTC, true
+		return domain.TimeInForceGTC, true
 	case tradingv1.TimeInForce_TIME_IN_FORCE_GTD:
-		return model.TimeInForceGTD, true
+		return domain.TimeInForceGTD, true
 	default:
 		return "", false
 	}
 }
 
-func toProtoOrderSide(side model.OrderSide) tradingv1.OrderSide {
+func toProtoOrderSide(side domain.OrderSide) tradingv1.OrderSide {
 	switch side {
-	case model.OrderSideBuy:
+	case domain.OrderSideBuy:
 		return tradingv1.OrderSide_ORDER_SIDE_BUY
-	case model.OrderSideSell:
+	case domain.OrderSideSell:
 		return tradingv1.OrderSide_ORDER_SIDE_SELL
 	default:
 		return tradingv1.OrderSide_ORDER_SIDE_UNSPECIFIED
 	}
 }
 
-func toProtoOrderType(orderType model.OrderType) tradingv1.OrderType {
+func toProtoOrderType(orderType domain.OrderType) tradingv1.OrderType {
 	switch orderType {
-	case model.OrderTypeMarket:
+	case domain.OrderTypeMarket:
 		return tradingv1.OrderType_ORDER_TYPE_MARKET
-	case model.OrderTypeLimit:
+	case domain.OrderTypeLimit:
 		return tradingv1.OrderType_ORDER_TYPE_LIMIT
 	default:
 		return tradingv1.OrderType_ORDER_TYPE_UNSPECIFIED
 	}
 }
 
-func toProtoOrderStatus(orderStatus model.OrderStatus) tradingv1.OrderStatus {
+func toProtoOrderStatus(orderStatus domain.OrderStatus) tradingv1.OrderStatus {
 	switch orderStatus {
-	case model.OrderStatusPending:
+	case domain.OrderStatusPending:
 		return tradingv1.OrderStatus_ORDER_STATUS_PENDING
-	case model.OrderStatusReserved:
+	case domain.OrderStatusReserved:
 		return tradingv1.OrderStatus_ORDER_STATUS_RESERVED
-	case model.OrderStatusOpen:
+	case domain.OrderStatusOpen:
 		return tradingv1.OrderStatus_ORDER_STATUS_OPEN
-	case model.OrderStatusPartiallyFilled:
+	case domain.OrderStatusPartiallyFilled:
 		return tradingv1.OrderStatus_ORDER_STATUS_PARTIALLY_FILLED
-	case model.OrderStatusFilled:
+	case domain.OrderStatusFilled:
 		return tradingv1.OrderStatus_ORDER_STATUS_FILLED
-	case model.OrderStatusCancelled:
+	case domain.OrderStatusCancelled:
 		return tradingv1.OrderStatus_ORDER_STATUS_CANCELLED
-	case model.OrderStatusRejected:
+	case domain.OrderStatusRejected:
 		return tradingv1.OrderStatus_ORDER_STATUS_REJECTED
-	case model.OrderStatusExpired:
+	case domain.OrderStatusExpired:
 		return tradingv1.OrderStatus_ORDER_STATUS_EXPIRED
 	default:
 		return tradingv1.OrderStatus_ORDER_STATUS_UNSPECIFIED

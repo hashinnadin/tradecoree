@@ -4,24 +4,25 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"gorm.io/gorm"
 )
 
-type PortfolioOperationType string
+type PortfolioOperationType = domain.PortfolioOperationType
 
 const (
-	PortfolioOperationReserve PortfolioOperationType = "RESERVE"
-	PortfolioOperationRelease PortfolioOperationType = "RELEASE"
+	PortfolioOperationReserve = domain.PortfolioOperationReserve
+	PortfolioOperationRelease = domain.PortfolioOperationRelease
 )
 
-type PortfolioOperationStatus string
+type PortfolioOperationStatus = domain.PortfolioOperationStatus
 
 const (
-	PortfolioOperationPending          PortfolioOperationStatus = "PENDING"
-	PortfolioOperationProcessing       PortfolioOperationStatus = "PROCESSING"
-	PortfolioOperationSucceeded        PortfolioOperationStatus = "SUCCEEDED"
-	PortfolioOperationPermanentFailure PortfolioOperationStatus = "PERMANENT_FAILURE"
-	PortfolioOperationCancelled        PortfolioOperationStatus = "CANCELLED"
+	PortfolioOperationPending          = domain.PortfolioOperationPending
+	PortfolioOperationProcessing       = domain.PortfolioOperationProcessing
+	PortfolioOperationSucceeded        = domain.PortfolioOperationSucceeded
+	PortfolioOperationPermanentFailure = domain.PortfolioOperationPermanentFailure
+	PortfolioOperationCancelled        = domain.PortfolioOperationCancelled
 )
 
 // PortfolioOperation is the durable outbox command for reserving or releasing

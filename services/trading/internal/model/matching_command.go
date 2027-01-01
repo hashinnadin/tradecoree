@@ -4,17 +4,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"gorm.io/gorm"
 )
 
-type MatchingCommandStatus string
+type MatchingCommandStatus = domain.MatchingCommandStatus
 
 const (
-	MatchingCommandPending          MatchingCommandStatus = "PENDING"
-	MatchingCommandProcessing       MatchingCommandStatus = "PROCESSING"
-	MatchingCommandSucceeded        MatchingCommandStatus = "SUCCEEDED"
-	MatchingCommandPermanentFailure MatchingCommandStatus = "PERMANENT_FAILURE"
-	MatchingCommandCancelled        MatchingCommandStatus = "CANCELLED"
+	MatchingCommandPending          = domain.MatchingCommandPending
+	MatchingCommandProcessing       = domain.MatchingCommandProcessing
+	MatchingCommandSucceeded        = domain.MatchingCommandSucceeded
+	MatchingCommandPermanentFailure = domain.MatchingCommandPermanentFailure
+	MatchingCommandCancelled        = domain.MatchingCommandCancelled
 )
 
 // MatchingCommand durably signals that an activated LIMIT order is ready for

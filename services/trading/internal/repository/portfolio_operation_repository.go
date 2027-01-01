@@ -7,12 +7,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-var ErrPortfolioOperationClaimLost = errors.New("portfolio operation claim was lost")
+var ErrPortfolioOperationClaimLost = domain.ErrPortfolioOperationClaimLost
 
 type PortfolioOperationRepository struct{ db *gorm.DB }
 

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 )
 
 func clearMatchingWorkerStartupEnv(t *testing.T) {
@@ -62,10 +62,10 @@ type fakeStartupRecovery struct {
 	steps  *[]string
 }
 
-func (f *fakeStartupRecovery) Run(context.Context) (service.RecoverySummary, error) {
+func (f *fakeStartupRecovery) Run(context.Context) (usecase.RecoverySummary, error) {
 	f.called = true
 	*f.steps = append(*f.steps, "recovery")
-	return service.RecoverySummary{ScannedOrders: 3}, f.err
+	return usecase.RecoverySummary{ScannedOrders: 3}, f.err
 }
 
 type fakeExpiryStarter struct {
@@ -90,7 +90,7 @@ func TestRunRecoveryBeforeExpiryStartupOrdering(t *testing.T) {
 	recovery := &fakeStartupRecovery{steps: &steps}
 	expiry := &fakeExpiryStarter{result: true, steps: &steps}
 	reported := false
-	summary, err := runRecoveryBeforeExpiry(context.Background(), recovery, expiry, func(got service.RecoverySummary) {
+	summary, err := runRecoveryBeforeExpiry(context.Background(), recovery, expiry, func(got usecase.RecoverySummary) {
 		reported = true
 		if got.ScannedOrders != 3 {
 			t.Errorf("reported scanned count = %d, want 3", got.ScannedOrders)
@@ -110,7 +110,7 @@ func TestRunRecoveryFailurePreventsExpiryStartup(t *testing.T) {
 	recovery := &fakeStartupRecovery{steps: &steps, err: recoveryErr}
 	expiry := &fakeExpiryStarter{result: true, steps: &steps}
 	reported := false
-	_, err := runRecoveryBeforeExpiry(context.Background(), recovery, expiry, func(service.RecoverySummary) { reported = true })
+	_, err := runRecoveryBeforeExpiry(context.Background(), recovery, expiry, func(usecase.RecoverySummary) { reported = true })
 	if !errors.Is(err, recoveryErr) || expiry.started || !reported {
 		t.Fatalf("startup err=%v expiry.started=%t reported=%t", err, expiry.started, reported)
 	}

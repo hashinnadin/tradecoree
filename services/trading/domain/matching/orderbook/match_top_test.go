@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 func TestMatchTopFullyFillsBothOrders(t *testing.T) {

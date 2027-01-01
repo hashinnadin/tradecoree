@@ -3,7 +3,7 @@ package orderbook
 import (
 	"fmt"
 
-	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+	matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 )
 
 // MatchIncomingOrder matches an incoming order against crossing orders on the

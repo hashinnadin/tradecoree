@@ -1,6 +1,6 @@
 package orderbook
 
-import matchingmodel "github.com/hashinnadin/TradeCore/services/trading/internal/matching/model"
+import matchingmodel "github.com/hashinnadin/TradeCore/services/trading/domain/matching/model"
 
 // MatchResult contains order snapshots after applying the matched quantity.
 type MatchResult struct {

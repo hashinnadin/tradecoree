@@ -7,16 +7,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/matching/partition"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
+	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-var ErrCanonicalExecutionConflict = errors.New("canonical execution ID was already used for different details")
-var ErrExecutionPartitionOwnershipLost = errors.New("execution partition ownership claim is lost or stale")
-var ErrExecutionPartitionMismatch = errors.New("execution partition does not match symbol")
+var ErrCanonicalExecutionConflict = domain.ErrCanonicalExecutionConflict
+var ErrExecutionPartitionOwnershipLost = domain.ErrExecutionPartitionOwnershipLost
+var ErrExecutionPartitionMismatch = domain.ErrExecutionPartitionMismatch
 
 type MatchOrderUpdater func(
 	buyOrder *model.Order,

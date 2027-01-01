@@ -11,7 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
+	compatpostgres "github.com/hashinnadin/TradeCore/services/trading/internal/compat/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/handler"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
@@ -79,8 +81,9 @@ func main() {
 	orderRepo := repository.NewOrderRepository(db)
 	walletOperationRepo := repository.NewWalletOperationRepository(db)
 	portfolioOperationRepo := repository.NewPortfolioOperationRepository(db)
-	recoveryService := service.NewRecoveryService(orderRepo, service.DefaultRecoveryBatchSize)
-	orderService := service.NewOrderService(orderRepo)
+	orderStore := compatpostgres.NewOrderRepository(orderRepo)
+	recoveryService := usecase.NewRecoveryUseCase(compatpostgres.NewRecoveryStoreAdapter(orderRepo), usecase.DefaultRecoveryBatchSize)
+	orderService := usecase.NewOrderUseCase(orderStore)
 	worker := service.NewOrderExpiryWorker(orderService, interval, 100)
 	walletConn, walletClient, err := service.DialWalletGRPC(walletConfig)
 	if err != nil {
@@ -140,7 +143,7 @@ func main() {
 	log.Println("Trading Service shutting down")
 }
 
-func logRecoverySummary(summary service.RecoverySummary) {
+func logRecoverySummary(summary usecase.RecoverySummary) {
 	level := "INFO"
 	if summary.ScanErrors > 0 {
 		level = "ERROR"
