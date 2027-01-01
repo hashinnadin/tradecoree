@@ -117,7 +117,8 @@ func TestWalletUseCaseDelegatesOperations(t *testing.T) {
 }
 
 func TestWalletUseCaseRejectsInvalidRequestsBeforeRepository(t *testing.T) {
-	useCase := NewWalletUseCase(&walletRepositoryFake{})
+	repository := &walletRepositoryFake{}
+	useCase := NewWalletUseCase(repository)
 	userID, orderID := uuid.New(), uuid.New()
 	tests := []struct {
 		name string
@@ -132,6 +133,14 @@ func TestWalletUseCaseRejectsInvalidRequestsBeforeRepository(t *testing.T) {
 			_, err := useCase.AddFunds(context.Background(), AddFundsRequest{UserID: userID, IdempotencyKey: "k"})
 			return err
 		}, ErrInvalidAmount},
+		{"deposit negative amount", func() error {
+			_, err := useCase.AddFunds(context.Background(), AddFundsRequest{UserID: userID, AmountPaise: -1, IdempotencyKey: "k"})
+			return err
+		}, ErrInvalidAmount},
+		{"balance missing user", func() error {
+			_, err := useCase.GetBalance(context.Background(), GetBalanceRequest{})
+			return err
+		}, ErrUserIDRequired},
 		{"deposit missing key", func() error {
 			_, err := useCase.AddFunds(context.Background(), AddFundsRequest{UserID: userID, AmountPaise: 1})
 			return err
@@ -159,6 +168,9 @@ func TestWalletUseCaseRejectsInvalidRequestsBeforeRepository(t *testing.T) {
 				t.Fatalf("error = %v, want %v", err, test.want)
 			}
 		})
+	}
+	if repository.calls != 0 {
+		t.Fatal("invalid requests must be rejected before calling the repository")
 	}
 }
 

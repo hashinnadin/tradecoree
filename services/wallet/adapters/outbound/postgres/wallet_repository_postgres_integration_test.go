@@ -38,6 +38,20 @@ func TestWalletRepositoryPostgresFinancialWorkflows(t *testing.T) {
 	// Fixtures use random user IDs. Ledger-backed wallets are left in the
 	// disposable database because the production schema makes ledger rows
 	// append-only and does not cascade-delete them.
+	t.Run("CreateWallet persists default INR balances", func(t *testing.T) {
+		userID := uuid.New()
+		wallet, err := repository.CreateWallet(context.Background(), userID)
+		if err != nil {
+			t.Fatalf("CreateWallet: %v", err)
+		}
+		if wallet.ID == uuid.Nil || wallet.UserID != userID || wallet.Currency != "INR" ||
+			wallet.AvailableBalance != 0 || wallet.ReservedBalance != 0 {
+			t.Fatalf("created wallet = %#v, want default zero-balance INR wallet", wallet)
+		}
+		assertAdapterWalletCount(t, db, userID, 1)
+		assertAdapterWallet(t, db, wallet.ID, 0, 0)
+	})
+
 	t.Run("GetBalance returns existing balances and remains consistent", func(t *testing.T) {
 		wallet := createAdapterTestWallet(t, db, repository, 12345)
 		if err := db.Model(&WalletRecord{}).Where("id = ?", wallet.ID).

@@ -10,7 +10,6 @@ import (
 	"github.com/hashinnadin/TradeCore/services/wallet/application/usecase"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
 	wallettesting "github.com/hashinnadin/TradeCore/services/wallet/infrastructure/testing"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/model"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -62,13 +61,13 @@ func setupWalletHandlerTest(t *testing.T) (*WalletHandler, *gorm.DB, uuid.UUID) 
 		t.Fatal("unsafe test database configuration")
 	}
 	userID := uuid.New()
-	wallet := &model.Wallet{UserID: userID, Currency: "INR", AvailableBalance: 100000}
+	wallet := &postgres.WalletRecord{UserID: userID, Currency: "INR", AvailableBalance: 100000}
 	if err := db.Create(wallet).Error; err != nil {
 		t.Fatalf("create test wallet: %v", err)
 	}
 	t.Cleanup(func() {
 		// Keep immutable ledger rows in the dedicated test database.
-		_ = db.Where("id = ?", wallet.ID).Delete(&model.Wallet{}).Error
+		_ = db.Where("id = ?", wallet.ID).Delete(&postgres.WalletRecord{}).Error
 	})
 	walletPort := postgres.NewWalletRepository(db)
 	return NewWalletHandler(usecase.NewWalletUseCase(walletPort)), db, userID
@@ -109,7 +108,7 @@ func TestUserIDFromContextRequiresSingleValidIdentity(t *testing.T) {
 
 func TestWalletHandlerUsesPropagatedUserIdentity(t *testing.T) {
 	handler, db, userID := setupWalletHandlerTest(t)
-	otherWallet := model.Wallet{UserID: uuid.New(), Currency: "INR", AvailableBalance: 4321}
+	otherWallet := postgres.WalletRecord{UserID: uuid.New(), Currency: "INR", AvailableBalance: 4321}
 	if err := db.Create(&otherWallet).Error; err != nil {
 		t.Fatalf("create second wallet: %v", err)
 	}
@@ -136,7 +135,7 @@ func TestAddFundsReturnsTransactionID(t *testing.T) {
 	if response.GetTransactionId() == "" {
 		t.Fatal("AddFunds returned an empty transaction ID")
 	}
-	var transaction model.WalletTransaction
+	var transaction postgres.WalletTransactionRecord
 	if err := db.First(&transaction, "id = ?", response.GetTransactionId()).Error; err != nil {
 		t.Fatalf("response transaction ID not found in database: %v", err)
 	}
@@ -153,7 +152,7 @@ func TestWithdrawFundsReturnsTransactionID(t *testing.T) {
 	if response.GetTransactionId() == "" {
 		t.Fatal("WithdrawFunds returned an empty transaction ID")
 	}
-	var transaction model.WalletTransaction
+	var transaction postgres.WalletTransactionRecord
 	if err := db.First(&transaction, "id = ?", response.GetTransactionId()).Error; err != nil {
 		t.Fatalf("response transaction ID not found in database: %v", err)
 	}
