@@ -237,6 +237,58 @@ func TestWalletRepositoryPostgresFinancialWorkflows(t *testing.T) {
 		assertLedgerCount(t, db, wallet.ID, domain.TransactionDeposit, 0)
 	})
 
+	t.Run("same deposit idempotency key is independent across wallets", func(t *testing.T) {
+		firstWallet := createAdapterTestWallet(t, db, repository, 1000)
+		secondWallet := createAdapterTestWallet(t, db, repository, 2000)
+		key := "cross-wallet-deposit-" + uuid.NewString()
+
+		first, err := repository.AddFunds(context.Background(), out.FundsOperation{
+			UserID: firstWallet.UserID, AmountPaise: 300, IdempotencyKey: key,
+		})
+		if err != nil {
+			t.Fatalf("deposit to first wallet: %v", err)
+		}
+		second, err := repository.AddFunds(context.Background(), out.FundsOperation{
+			UserID: secondWallet.UserID, AmountPaise: 700, IdempotencyKey: key,
+		})
+		if err != nil {
+			t.Fatalf("same idempotency key on second wallet: %v", err)
+		}
+		if first.TransactionID == second.TransactionID {
+			t.Fatalf("different wallets returned the same transaction ID %s", first.TransactionID)
+		}
+		assertAdapterWallet(t, db, firstWallet.ID, 1300, 0)
+		assertAdapterWallet(t, db, secondWallet.ID, 2700, 0)
+		assertLedgerCount(t, db, firstWallet.ID, domain.TransactionDeposit, 1)
+		assertLedgerCount(t, db, secondWallet.ID, domain.TransactionDeposit, 1)
+	})
+
+	t.Run("ledger transaction update is rejected and original values remain", func(t *testing.T) {
+		wallet := createAdapterTestWallet(t, db, repository, 1000)
+		result, err := repository.AddFunds(context.Background(), out.FundsOperation{
+			UserID: wallet.UserID, AmountPaise: 250, IdempotencyKey: "immutable-deposit-" + uuid.NewString(),
+		})
+		if err != nil {
+			t.Fatalf("create ledger transaction: %v", err)
+		}
+
+		update := db.Model(&WalletTransactionRecord{}).
+			Where("id = ?", result.TransactionID).
+			Update("amount", 999)
+		if update.Error == nil {
+			t.Fatal("expected database to reject ledger transaction update")
+		}
+
+		var transaction WalletTransactionRecord
+		if err := db.First(&transaction, "id = ?", result.TransactionID).Error; err != nil {
+			t.Fatalf("reload immutable ledger transaction: %v", err)
+		}
+		if transaction.Amount != 250 || transaction.Type != domain.TransactionDeposit || transaction.WalletID != wallet.ID {
+			t.Fatalf("ledger transaction changed after rejected update: %#v", transaction)
+		}
+		assertAdapterWallet(t, db, wallet.ID, 1250, 0)
+	})
+
 	t.Run("withdraw success duplicate insufficient and conflicting idempotency", func(t *testing.T) {
 		wallet := createAdapterTestWallet(t, db, repository, 10000)
 		operation := out.FundsOperation{UserID: wallet.UserID, AmountPaise: 4000, IdempotencyKey: "withdraw-" + uuid.NewString()}
@@ -363,6 +415,60 @@ func TestWalletRepositoryPostgresFinancialWorkflows(t *testing.T) {
 		assertLedgerCount(t, db, wallet.ID, domain.TransactionReserve, 1)
 	})
 
+	t.Run("reservation ledger failure rolls back wallet balances", func(t *testing.T) {
+		wallet := createAdapterTestWallet(t, db, repository, 40000)
+		_, err := repository.ReserveFunds(context.Background(), out.FundsOperation{
+			UserID: wallet.UserID, OrderID: uuid.New(), AmountPaise: 12000,
+			IdempotencyKey: strings.Repeat("r", 101),
+		})
+		if err == nil {
+			t.Fatal("expected oversized ledger idempotency key to fail reservation insertion")
+		}
+		assertAdapterWallet(t, db, wallet.ID, 40000, 0)
+		assertLedgerCount(t, db, wallet.ID, domain.TransactionReserve, 0)
+	})
+
+	t.Run("concurrent reservations for the same order with different keys allow one", func(t *testing.T) {
+		wallet := createAdapterTestWallet(t, db, repository, 50000)
+		orderID := uuid.New()
+		const workers = 8
+		start := make(chan struct{})
+		results := make(chan error, workers)
+		var wait sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			key := "same-order-reserve-race-" + uuid.NewString()
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				<-start
+				_, err := repository.ReserveFunds(context.Background(), out.FundsOperation{
+					UserID: wallet.UserID, OrderID: orderID, AmountPaise: 10000, IdempotencyKey: key,
+				})
+				results <- err
+			}()
+		}
+		close(start)
+		wait.Wait()
+		close(results)
+
+		successes, duplicates := 0, 0
+		for err := range results {
+			switch {
+			case err == nil:
+				successes++
+			case errors.Is(err, domain.ErrDuplicateOrderReservation):
+				duplicates++
+			default:
+				t.Errorf("unexpected concurrent reservation result: %v", err)
+			}
+		}
+		if successes != 1 || duplicates != workers-1 {
+			t.Fatalf("reservation results: successes=%d duplicates=%d, want 1 and %d", successes, duplicates, workers-1)
+		}
+		assertAdapterWallet(t, db, wallet.ID, 40000, 10000)
+		assertLedgerCount(t, db, wallet.ID, domain.TransactionReserve, 1)
+	})
+
 	t.Run("concurrent duplicate reservation is idempotent", func(t *testing.T) {
 		wallet := createAdapterTestWallet(t, db, repository, 50000)
 		operation := out.FundsOperation{
@@ -459,6 +565,27 @@ func TestWalletRepositoryPostgresFinancialWorkflows(t *testing.T) {
 		assertLedgerCount(t, db, wallet.ID, domain.TransactionRelease, 2)
 	})
 
+	t.Run("release with the wrong order ID is rejected", func(t *testing.T) {
+		wallet := createAdapterTestWallet(t, db, repository, 50000)
+		reservedOrderID := uuid.New()
+		if _, err := repository.ReserveFunds(context.Background(), out.FundsOperation{
+			UserID: wallet.UserID, OrderID: reservedOrderID, AmountPaise: 20000,
+			IdempotencyKey: "wrong-order-reserve-" + uuid.NewString(),
+		}); err != nil {
+			t.Fatalf("reserve funds for original order: %v", err)
+		}
+
+		_, err := repository.ReleaseFunds(context.Background(), out.FundsOperation{
+			UserID: wallet.UserID, OrderID: uuid.New(), AmountPaise: 10000,
+			IdempotencyKey: "wrong-order-release-" + uuid.NewString(),
+		})
+		if !errors.Is(err, domain.ErrReleaseExceedsReservation) {
+			t.Fatalf("wrong-order release error = %v, want ErrReleaseExceedsReservation", err)
+		}
+		assertAdapterWallet(t, db, wallet.ID, 30000, 20000)
+		assertLedgerCount(t, db, wallet.ID, domain.TransactionRelease, 0)
+	})
+
 	t.Run("settlement remaining amount duplicate and one-per-order rule", func(t *testing.T) {
 		wallet := createAdapterTestWallet(t, db, repository, 50000)
 		orderID := uuid.New()
@@ -493,6 +620,19 @@ func TestWalletRepositoryPostgresFinancialWorkflows(t *testing.T) {
 		}
 		assertAdapterWallet(t, db, wallet.ID, 30000, 0)
 		assertLedgerCount(t, db, wallet.ID, domain.TransactionSettle, 1)
+	})
+
+	t.Run("settlement without reservation is rejected", func(t *testing.T) {
+		wallet := createAdapterTestWallet(t, db, repository, 30000)
+		_, err := repository.SettleFunds(context.Background(), out.FundsOperation{
+			UserID: wallet.UserID, OrderID: uuid.New(), AmountPaise: 5000,
+			IdempotencyKey: "unreserved-settlement-" + uuid.NewString(),
+		})
+		if !errors.Is(err, domain.ErrInsufficientReservedFunds) {
+			t.Fatalf("unreserved settlement error = %v, want ErrInsufficientReservedFunds", err)
+		}
+		assertAdapterWallet(t, db, wallet.ID, 30000, 0)
+		assertLedgerCount(t, db, wallet.ID, domain.TransactionSettle, 0)
 	})
 
 	t.Run("settlement rolls back balance when ledger insert fails", func(t *testing.T) {
