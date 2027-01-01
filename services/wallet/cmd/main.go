@@ -5,11 +5,11 @@ import (
 	"net"
 	"os"
 
+	"github.com/hashinnadin/TradeCore/services/wallet/adapters/inbound/grpc"
 	"github.com/hashinnadin/TradeCore/services/wallet/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/wallet/application/usecase"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/config"
-	"github.com/hashinnadin/TradeCore/services/wallet/internal/handler"
 	"github.com/hashinnadin/TradeCore/services/wallet/migrations"
 	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
