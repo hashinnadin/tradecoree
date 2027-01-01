@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
+	applicationworker "github.com/hashinnadin/TradeCore/services/trading/application/worker"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
 
 	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
@@ -90,13 +91,19 @@ func main() {
 		log.Fatalf("Trading Wallet gRPC client initialization failed: %v", err)
 	}
 	defer walletConn.Close()
-	walletWorker := service.NewWalletOperationWorker(walletOperationRepo, walletClient, walletConfig)
+	walletWorker := applicationworker.NewWalletOperationWorker(
+		repository.NewWalletOperationStoreAdapter(walletOperationRepo),
+		service.NewWalletClientAdapter(walletClient), walletConfig.Timeout, walletConfig.Lease,
+	)
 	portfolioConn, portfolioClient, err := service.DialPortfolioGRPC(portfolioConfig)
 	if err != nil {
 		log.Fatalf("Trading Portfolio gRPC client initialization failed: %v", err)
 	}
 	defer portfolioConn.Close()
-	portfolioWorker := service.NewPortfolioOperationWorker(portfolioOperationRepo, portfolioClient, portfolioConfig)
+	portfolioWorker := applicationworker.NewPortfolioOperationWorker(
+		repository.NewPortfolioOperationStoreAdapter(portfolioOperationRepo),
+		service.NewPortfolioClientAdapter(portfolioClient), portfolioConfig.Timeout, portfolioConfig.Lease,
+	)
 	port := os.Getenv("TRADING_GRPC_PORT")
 	if port == "" {
 		port = "50053"
