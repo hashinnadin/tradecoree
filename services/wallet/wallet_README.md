@@ -150,7 +150,7 @@ error handler.
 The Wallet Service stores wallet and transaction data in PostgreSQL.
 GORM is used by the application to interact with the database.
 
-The service has migration files under services/wallet/migrations/. The
+The service has migration files under services/wallet/infrastructure/postgres/migrations/. The
 migration runner applies the wallet schema at startup and records which
 migration has been applied. The test database setup uses the same
 migration runner.

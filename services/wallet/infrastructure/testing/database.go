@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/hashinnadin/TradeCore/services/wallet/migrations"
+	"github.com/hashinnadin/TradeCore/services/wallet/infrastructure/postgres/migrations"
 	"github.com/joho/godotenv"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"

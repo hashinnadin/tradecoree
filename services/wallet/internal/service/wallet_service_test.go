@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	wallettesting "github.com/hashinnadin/TradeCore/services/wallet/infrastructure/testing"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/model"
 	"github.com/hashinnadin/TradeCore/services/wallet/internal/repository"
-	wallettesting "github.com/hashinnadin/TradeCore/services/wallet/internal/testing"
 	"gorm.io/gorm"
 )
 
