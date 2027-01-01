@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 )
 
 type matchedExecutionStoreStub struct {

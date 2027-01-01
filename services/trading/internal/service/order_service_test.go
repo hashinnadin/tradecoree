@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"gorm.io/gorm"
 )
 

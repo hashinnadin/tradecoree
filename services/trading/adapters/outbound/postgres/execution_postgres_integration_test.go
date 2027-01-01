@@ -1,4 +1,4 @@
-package repository_test
+package postgres_test
 
 import (
 	"context"
@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"github.com/hashinnadin/TradeCore/services/trading/migrations"
 	"gorm.io/driver/postgres"

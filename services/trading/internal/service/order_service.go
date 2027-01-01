@@ -7,9 +7,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	compatpostgres "github.com/hashinnadin/TradeCore/services/trading/internal/compat/postgres"
+
+	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 )
 
 var (
@@ -63,7 +63,7 @@ type OrderService struct {
 }
 
 func NewOrderService(orders OrderStore) *OrderService {
-	return &OrderService{orders: orders, usecase: usecase.NewOrderUseCase(compatpostgres.NewOrderStoreAdapter(orders))}
+	return &OrderService{orders: orders, usecase: usecase.NewOrderUseCase(repository.NewOrderStoreAdapter(orders))}
 }
 
 type CreateOrderRequest struct {
@@ -130,7 +130,7 @@ func (s *OrderService) GetOrderHistory(ctx context.Context, userID uuid.UUID, fi
 	}
 	result := make([]model.Order, len(orders))
 	for i := range orders {
-		result[i] = compatpostgres.ToPersistenceOrder(orders[i])
+		result[i] = repository.ToPersistenceOrder(orders[i])
 	}
 	return result, nil
 }
@@ -159,7 +159,7 @@ func toLegacyOrder(order *domain.Order) *model.Order {
 	if order == nil {
 		return nil
 	}
-	record := compatpostgres.ToPersistenceOrder(*order)
+	record := repository.ToPersistenceOrder(*order)
 	return &record
 }
 

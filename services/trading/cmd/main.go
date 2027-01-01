@@ -13,10 +13,10 @@ import (
 
 	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
-	compatpostgres "github.com/hashinnadin/TradeCore/services/trading/internal/compat/postgres"
+
+	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/handler"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"github.com/hashinnadin/TradeCore/services/trading/migrations"
 	"github.com/joho/godotenv"
@@ -81,8 +81,8 @@ func main() {
 	orderRepo := repository.NewOrderRepository(db)
 	walletOperationRepo := repository.NewWalletOperationRepository(db)
 	portfolioOperationRepo := repository.NewPortfolioOperationRepository(db)
-	orderStore := compatpostgres.NewOrderRepository(orderRepo)
-	recoveryService := usecase.NewRecoveryUseCase(compatpostgres.NewRecoveryStoreAdapter(orderRepo), usecase.DefaultRecoveryBatchSize)
+	orderStore := repository.NewOrderPortAdapter(orderRepo)
+	recoveryService := usecase.NewRecoveryUseCase(repository.NewRecoveryStoreAdapter(orderRepo), usecase.DefaultRecoveryBatchSize)
 	orderService := usecase.NewOrderUseCase(orderStore)
 	worker := service.NewOrderExpiryWorker(orderService, interval, 100)
 	walletConn, walletClient, err := service.DialWalletGRPC(walletConfig)

@@ -6,9 +6,9 @@ import (
 	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
-	compatpostgres "github.com/hashinnadin/TradeCore/services/trading/internal/compat/postgres"
+
+	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 )
 
 type MatchedExecutionStore interface {
@@ -21,7 +21,7 @@ type ExecutionService struct {
 }
 
 func NewExecutionService(store MatchedExecutionStore, mappers ...*partition.Mapper) *ExecutionService {
-	return &ExecutionService{store: store, usecase: usecase.NewExecutionUseCase(compatpostgres.NewExecutionStoreAdapter(store), mappers...)}
+	return &ExecutionService{store: store, usecase: usecase.NewExecutionUseCase(repository.NewExecutionStoreAdapter(store), mappers...)}
 }
 
 type RecordMatchRequest struct {
@@ -47,7 +47,7 @@ func (s *ExecutionService) RecordMatch(ctx context.Context, request RecordMatchR
 	}
 	return &repository.RecordedMatch{
 		Event:    model.ExecutionEvent{ID: result.Event.ID, Symbol: result.Event.Symbol, BuyOrderID: result.Event.BuyOrderID, SellOrderID: result.Event.SellOrderID, Quantity: result.Event.Quantity, PricePaise: result.Event.PricePaise, NotionalPaise: result.Event.NotionalPaise, ExecutedAt: result.Event.ExecutedAt, CreatedAt: result.Event.CreatedAt},
-		BuyOrder: compatpostgres.ToPersistenceOrder(result.BuyOrder), SellOrder: compatpostgres.ToPersistenceOrder(result.SellOrder), Created: result.Created,
+		BuyOrder: repository.ToPersistenceOrder(result.BuyOrder), SellOrder: repository.ToPersistenceOrder(result.SellOrder), Created: result.Created,
 	}, nil
 }
 

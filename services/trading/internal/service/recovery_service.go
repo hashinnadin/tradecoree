@@ -8,9 +8,9 @@ import (
 	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
 	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	compatpostgres "github.com/hashinnadin/TradeCore/services/trading/internal/compat/postgres"
+
+	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/repository"
 )
 
 const (
@@ -64,7 +64,7 @@ type RecoveryService struct {
 }
 
 func NewRecoveryService(store RecoveryStore, batchSize int) *RecoveryService {
-	return &RecoveryService{store: store, usecase: usecase.NewRecoveryUseCase(compatpostgres.NewRecoveryStoreAdapter(store), batchSize)}
+	return &RecoveryService{store: store, usecase: usecase.NewRecoveryUseCase(repository.NewRecoveryStoreAdapter(store), batchSize)}
 }
 
 func (s *RecoveryService) Run(ctx context.Context) (RecoverySummary, error) {
@@ -89,5 +89,5 @@ func isRecoveryEligibleStatus(status model.OrderStatus) bool {
 	return usecase.IsRecoveryEligibleStatus(domain.OrderStatus(status))
 }
 func classifyRecoveryRecord(record repository.RecoveryOrderRecord) []RecoveryInconsistency {
-	return usecase.ClassifyRecoveryRecord(out.RecoveryOrderRecord{Order: compatpostgres.ToDomainOrder(record.Order), FillQuantity: record.FillQuantity, FillCount: record.FillCount})
+	return usecase.ClassifyRecoveryRecord(out.RecoveryOrderRecord{Order: repository.ToDomainOrder(record.Order), FillQuantity: record.FillQuantity, FillCount: record.FillCount})
 }
