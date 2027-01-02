@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -35,7 +34,7 @@ func (r *MatchingCommandRepository) ClaimNext(
 	ownerID string,
 	fencingToken int64,
 	lease time.Duration,
-) (*model.MatchingCommand, error) {
+) (*MatchingCommand, error) {
 	ownerID = strings.TrimSpace(ownerID)
 	if partitionID < 0 || partitionID >= matchingCommandPartitionMapper.PartitionCount() || ownerID == "" || fencingToken <= 0 {
 		return nil, ErrInvalidPartitionLease
@@ -43,12 +42,12 @@ func (r *MatchingCommandRepository) ClaimNext(
 	if lease <= 0 {
 		return nil, errors.New("matching command lease must be positive")
 	}
-	var claimed *model.MatchingCommand
+	var claimed *MatchingCommand
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Lock ownership first, matching RecordMatch's partition-first lock
 		// order. Check lease time only after acquiring the row lock so time spent
 		// waiting for a previous holder cannot make an expired lease look active.
-		var ownership model.PartitionOwnership
+		var ownership PartitionOwnership
 		ownershipErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&ownership, "partition_id = ?", partitionID).Error
 		if errors.Is(ownershipErr, gorm.ErrRecordNotFound) {
@@ -66,11 +65,11 @@ func (r *MatchingCommandRepository) ClaimNext(
 			return ErrMatchingCommandPartitionOwnershipLost
 		}
 
-		var command model.MatchingCommand
+		var command MatchingCommand
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where(`partition_id = ? AND ((status = ? AND available_at <= clock_timestamp()) OR
 				(status = ? AND locked_until IS NOT NULL AND locked_until <= clock_timestamp()))`,
-				partitionID, model.MatchingCommandPending, model.MatchingCommandProcessing).
+				partitionID, MatchingCommandPending, MatchingCommandProcessing).
 			Order("available_at ASC").Order("created_at ASC").Order("id ASC").
 			First(&command).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -81,8 +80,8 @@ func (r *MatchingCommandRepository) ClaimNext(
 		}
 
 		token := uuid.New()
-		result := tx.Model(&model.MatchingCommand{}).Where("id = ? AND partition_id = ?", command.ID, partitionID).Updates(map[string]interface{}{
-			"status":      model.MatchingCommandProcessing,
+		result := tx.Model(&MatchingCommand{}).Where("id = ? AND partition_id = ?", command.ID, partitionID).Updates(map[string]interface{}{
+			"status":      MatchingCommandProcessing,
 			"attempts":    gorm.Expr("attempts + 1"),
 			"claim_token": token,
 			"claimed_at":  gorm.Expr("clock_timestamp()"),
@@ -110,14 +109,14 @@ func (r *MatchingCommandRepository) ClaimNext(
 	return claimed, nil
 }
 
-func (r *MatchingCommandRepository) Complete(ctx context.Context, command *model.MatchingCommand) error {
+func (r *MatchingCommandRepository) Complete(ctx context.Context, command *MatchingCommand) error {
 	if err := validateMatchingCommandClaim(command); err != nil {
 		return err
 	}
-	result := r.db.WithContext(ctx).Model(&model.MatchingCommand{}).
-		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
+	result := r.db.WithContext(ctx).Model(&MatchingCommand{}).
+		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, MatchingCommandProcessing, *command.ClaimToken).
 		Updates(map[string]interface{}{
-			"status":       model.MatchingCommandSucceeded,
+			"status":       MatchingCommandSucceeded,
 			"finished_at":  gorm.Expr("clock_timestamp()"),
 			"locked_until": nil,
 			"claim_token":  nil,
@@ -132,17 +131,17 @@ func (r *MatchingCommandRepository) Complete(ctx context.Context, command *model
 	return nil
 }
 
-func (r *MatchingCommandRepository) Retry(ctx context.Context, command *model.MatchingCommand, errorCode string, delay time.Duration) error {
+func (r *MatchingCommandRepository) Retry(ctx context.Context, command *MatchingCommand, errorCode string, delay time.Duration) error {
 	if err := validateMatchingCommandClaim(command); err != nil {
 		return err
 	}
 	if delay < 0 {
 		return errors.New("matching command retry delay must not be negative")
 	}
-	result := r.db.WithContext(ctx).Model(&model.MatchingCommand{}).
-		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
+	result := r.db.WithContext(ctx).Model(&MatchingCommand{}).
+		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, MatchingCommandProcessing, *command.ClaimToken).
 		Updates(map[string]interface{}{
-			"status":          model.MatchingCommandPending,
+			"status":          MatchingCommandPending,
 			"available_at":    gorm.Expr("clock_timestamp() + (? * interval '1 microsecond')", delay.Microseconds()),
 			"locked_until":    nil,
 			"claim_token":     nil,
@@ -158,14 +157,14 @@ func (r *MatchingCommandRepository) Retry(ctx context.Context, command *model.Ma
 	return nil
 }
 
-func (r *MatchingCommandRepository) Fail(ctx context.Context, command *model.MatchingCommand, errorCode string) error {
+func (r *MatchingCommandRepository) Fail(ctx context.Context, command *MatchingCommand, errorCode string) error {
 	if err := validateMatchingCommandClaim(command); err != nil {
 		return err
 	}
-	result := r.db.WithContext(ctx).Model(&model.MatchingCommand{}).
-		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, model.MatchingCommandProcessing, *command.ClaimToken).
+	result := r.db.WithContext(ctx).Model(&MatchingCommand{}).
+		Where("id = ? AND status = ? AND claim_token = ? AND locked_until > clock_timestamp()", command.ID, MatchingCommandProcessing, *command.ClaimToken).
 		Updates(map[string]interface{}{
-			"status":          model.MatchingCommandPermanentFailure,
+			"status":          MatchingCommandPermanentFailure,
 			"finished_at":     gorm.Expr("clock_timestamp()"),
 			"locked_until":    nil,
 			"claim_token":     nil,
@@ -181,7 +180,7 @@ func (r *MatchingCommandRepository) Fail(ctx context.Context, command *model.Mat
 	return nil
 }
 
-func validateMatchingCommandClaim(command *model.MatchingCommand) error {
+func validateMatchingCommandClaim(command *MatchingCommand) error {
 	if command == nil || command.ID == uuid.Nil || command.ClaimToken == nil || *command.ClaimToken == uuid.Nil {
 		return errors.New("a valid claimed matching command is required")
 	}
@@ -190,19 +189,19 @@ func validateMatchingCommandClaim(command *model.MatchingCommand) error {
 
 // createMatchingCommand is called only inside the transaction that activates
 // the order. A failed insert therefore rolls back OPEN and reservation state.
-func createMatchingCommand(tx *gorm.DB, order *model.Order) error {
-	if order == nil || order.ID == uuid.Nil || order.Status != model.OrderStatusOpen ||
-		order.Type != model.OrderTypeLimit || strings.TrimSpace(order.Symbol) == "" || order.Quantity <= 0 ||
+func createMatchingCommand(tx *gorm.DB, order *Order) error {
+	if order == nil || order.ID == uuid.Nil || order.Status != OrderStatusOpen ||
+		order.Type != OrderTypeLimit || strings.TrimSpace(order.Symbol) == "" || order.Quantity <= 0 ||
 		order.FilledQuantity < 0 || order.FilledQuantity > order.Quantity ||
 		order.LimitPricePaise == nil || *order.LimitPricePaise <= 0 {
 		return errors.New("a valid OPEN LIMIT order is required for a matching command")
 	}
 	switch order.Side {
-	case model.OrderSideBuy:
+	case OrderSideBuy:
 		if order.ReservedCashPaise <= 0 || order.Quantity > order.ReservedCashPaise / *order.LimitPricePaise {
 			return errors.New("LIMIT BUY order has no sufficient Wallet reservation")
 		}
-	case model.OrderSideSell:
+	case OrderSideSell:
 		if order.ReservedQuantity < order.Quantity-order.FilledQuantity {
 			return errors.New("LIMIT SELL order has no sufficient Portfolio reservation")
 		}
@@ -215,11 +214,11 @@ func createMatchingCommand(tx *gorm.DB, order *model.Order) error {
 		return fmt.Errorf("map order symbol to matching partition: %w", err)
 	}
 
-	return tx.Create(&model.MatchingCommand{
+	return tx.Create(&MatchingCommand{
 		ID:          uuid.New(),
 		OrderID:     order.ID,
 		Symbol:      order.Symbol,
 		PartitionID: partitionID,
-		Status:      model.MatchingCommandPending,
+		Status:      MatchingCommandPending,
 	}).Error
 }

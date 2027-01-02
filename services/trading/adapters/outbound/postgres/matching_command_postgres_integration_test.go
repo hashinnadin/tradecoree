@@ -9,8 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -20,7 +20,7 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 	db := openTradingTestDatabase(t)
 	orders := repository.NewOrderRepository(db)
 	walletOperations := repository.NewWalletOperationRepository(db)
-	orderService := service.NewOrderService(orders)
+	orderService := service.NewOrderService(repository.NewOrderPortAdapter(orders))
 	ctx := context.Background()
 	userID := uuid.New()
 	orderIDs := make([]uuid.UUID, 0, 2)
@@ -29,13 +29,13 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 			return
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.MatchingCommand{}).Error; err != nil {
+			if err := tx.Where("order_id IN ?", orderIDs).Delete(&repository.MatchingCommand{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.WalletOperation{}).Error; err != nil {
+			if err := tx.Where("order_id IN ?", orderIDs).Delete(&repository.WalletOperation{}).Error; err != nil {
 				return err
 			}
-			return tx.Where("id IN ?", orderIDs).Delete(&model.Order{}).Error
+			return tx.Where("id IN ?", orderIDs).Delete(&repository.Order{}).Error
 		}); err != nil {
 			t.Errorf("clean up matching command fixtures: %v", err)
 		}
@@ -44,7 +44,7 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 	price := int64(1250)
 	order, err := orderService.CreateOrder(ctx, service.CreateOrderRequest{
 		UserID: userID, IdempotencyKey: "matching-command-atomic-" + uuid.NewString(),
-		Symbol: "INFY", Side: model.OrderSideBuy, Type: model.OrderTypeLimit,
+		Symbol: "INFY", Side: repository.OrderSideBuy, Type: repository.OrderTypeLimit,
 		Quantity: 4, LimitPricePaise: &price,
 	})
 	if err != nil {
@@ -59,10 +59,10 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 		t.Fatalf("complete Wallet reservation and activate: %v", err)
 	}
 	storedOrder, err := orders.GetOrderByID(ctx, order.ID)
-	if err != nil || storedOrder.Status != model.OrderStatusOpen || storedOrder.AcceptedAt == nil {
+	if err != nil || storedOrder.Status != repository.OrderStatusOpen || storedOrder.AcceptedAt == nil {
 		t.Fatalf("activated LIMIT BUY order = %+v, error=%v", storedOrder, err)
 	}
-	var storedCommand model.MatchingCommand
+	var storedCommand repository.MatchingCommand
 	if err := db.Where("order_id = ?", order.ID).First(&storedCommand).Error; err != nil {
 		t.Fatalf("load matching command committed with OPEN order: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if storedCommand.Status != model.MatchingCommandPending || storedCommand.Symbol != order.Symbol || storedCommand.PartitionID != wantPartitionID {
+	if storedCommand.Status != repository.MatchingCommandPending || storedCommand.Symbol != order.Symbol || storedCommand.PartitionID != wantPartitionID {
 		t.Fatalf("matching command after activation = %+v", storedCommand)
 	}
 
@@ -78,25 +78,25 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 		t.Fatalf("retry completed reservation: %v", err)
 	}
 	var commandCount int64
-	if err := db.Model(&model.MatchingCommand{}).Where("order_id = ?", order.ID).Count(&commandCount).Error; err != nil || commandCount != 1 {
+	if err := db.Model(&repository.MatchingCommand{}).Where("order_id = ?", order.ID).Count(&commandCount).Error; err != nil || commandCount != 1 {
 		t.Fatalf("matching commands after retry = %d, error=%v", commandCount, err)
 	}
-	duplicate := model.MatchingCommand{ID: uuid.New(), OrderID: order.ID, Symbol: order.Symbol, PartitionID: wantPartitionID, Status: model.MatchingCommandPending}
+	duplicate := repository.MatchingCommand{ID: uuid.New(), OrderID: order.ID, Symbol: order.Symbol, PartitionID: wantPartitionID, Status: repository.MatchingCommandPending}
 	if err := db.Create(&duplicate).Error; err == nil {
 		t.Fatal("duplicate command for an order unexpectedly inserted")
 	}
 
 	// A conflicting command row forces the activation transaction's insert to
 	// fail. The order and Wallet operation must both retain their prior state.
-	rollbackOrder := &model.Order{
+	rollbackOrder := &repository.Order{
 		ID: uuid.New(), UserID: userID, IdempotencyKey: "matching-command-rollback-" + uuid.NewString(),
-		RequestHash: "matching-command-integration-test", Symbol: "TCS", Side: model.OrderSideBuy,
-		Type: model.OrderTypeLimit, TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusPending,
+		RequestHash: "matching-command-integration-test", Symbol: "TCS", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeLimit, TimeInForce: repository.TimeInForceGTC, Status: repository.OrderStatusPending,
 		Quantity: 2, LimitPricePaise: &price, Version: 1,
 	}
-	rollbackOperation := &model.WalletOperation{
-		ID: uuid.New(), OrderID: rollbackOrder.ID, UserID: userID, Type: model.WalletOperationReserve,
-		Status: model.WalletOperationPending, AmountPaise: 2 * price,
+	rollbackOperation := &repository.WalletOperation{
+		ID: uuid.New(), OrderID: rollbackOrder.ID, UserID: userID, Type: repository.WalletOperationReserve,
+		Status: repository.WalletOperationPending, AmountPaise: 2 * price,
 		IdempotencyKey: "order:" + rollbackOrder.ID.String() + ":reserve", AvailableAt: time.Now().UTC(),
 	}
 	if err := orders.CreateOrderWithWalletOperation(ctx, rollbackOrder, rollbackOperation); err != nil {
@@ -107,7 +107,7 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	conflict := model.MatchingCommand{ID: uuid.New(), OrderID: rollbackOrder.ID, Symbol: rollbackOrder.Symbol, PartitionID: rollbackPartitionID, Status: model.MatchingCommandPending}
+	conflict := repository.MatchingCommand{ID: uuid.New(), OrderID: rollbackOrder.ID, Symbol: rollbackOrder.Symbol, PartitionID: rollbackPartitionID, Status: repository.MatchingCommandPending}
 	if err := db.Create(&conflict).Error; err != nil {
 		t.Fatalf("create command conflict fixture: %v", err)
 	}
@@ -119,32 +119,32 @@ func TestMatchingCommandPostgresAtomicActivationAndDuplicatePrevention(t *testin
 		t.Fatal("activation with duplicate matching command unexpectedly succeeded")
 	}
 	rolledBackOrder, err := orders.GetOrderByID(ctx, rollbackOrder.ID)
-	if err != nil || rolledBackOrder.Status != model.OrderStatusPending || rolledBackOrder.Version != 1 || rolledBackOrder.ReservedCashPaise != 0 {
+	if err != nil || rolledBackOrder.Status != repository.OrderStatusPending || rolledBackOrder.Version != 1 || rolledBackOrder.ReservedCashPaise != 0 {
 		t.Fatalf("order after command insert failure = %+v, error=%v", rolledBackOrder, err)
 	}
-	var rolledBackOperation model.WalletOperation
+	var rolledBackOperation repository.WalletOperation
 	if err := db.First(&rolledBackOperation, "id = ?", rollbackOperation.ID).Error; err != nil {
 		t.Fatalf("load Wallet operation after rollback: %v", err)
 	}
-	if rolledBackOperation.Status != model.WalletOperationProcessing || rolledBackOperation.ClaimToken == nil {
+	if rolledBackOperation.Status != repository.WalletOperationProcessing || rolledBackOperation.ClaimToken == nil {
 		t.Fatalf("Wallet operation after activation rollback = %+v", rolledBackOperation)
 	}
 
-	reservedOrder := model.Order{
+	reservedOrder := repository.Order{
 		ID: uuid.New(), UserID: userID, IdempotencyKey: "matching-command-direct-transition-" + uuid.NewString(),
-		RequestHash: "matching-command-integration-test", Symbol: "TCS", Side: model.OrderSideBuy,
-		Type: model.OrderTypeLimit, TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusReserved,
+		RequestHash: "matching-command-integration-test", Symbol: "TCS", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeLimit, TimeInForce: repository.TimeInForceGTC, Status: repository.OrderStatusReserved,
 		Quantity: 2, LimitPricePaise: &price, ReservedCashPaise: 2 * price, Version: 2,
 	}
 	if err := db.Create(&reservedOrder).Error; err != nil {
 		t.Fatalf("create direct transition fixture: %v", err)
 	}
 	orderIDs = append(orderIDs, reservedOrder.ID)
-	updated, err := orders.TransitionOrderIfVersion(ctx, userID, reservedOrder.ID, reservedOrder.Version, model.OrderStatusReserved, model.OrderStatusOpen)
+	updated, err := orders.TransitionOrderIfVersion(ctx, userID, reservedOrder.ID, reservedOrder.Version, repository.OrderStatusReserved, repository.OrderStatusOpen)
 	if err != nil || !updated {
 		t.Fatalf("open order through versioned transition = %t, error=%v", updated, err)
 	}
-	var transitionCommand model.MatchingCommand
+	var transitionCommand repository.MatchingCommand
 	if err := db.Where("order_id = ?", reservedOrder.ID).First(&transitionCommand).Error; err != nil {
 		t.Fatalf("load command from versioned activation path: %v", err)
 	}
@@ -170,10 +170,10 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 			return
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.MatchingCommand{}).Error; err != nil {
+			if err := tx.Where("order_id IN ?", orderIDs).Delete(&repository.MatchingCommand{}).Error; err != nil {
 				return err
 			}
-			return tx.Where("id IN ?", orderIDs).Delete(&model.Order{}).Error
+			return tx.Where("id IN ?", orderIDs).Delete(&repository.Order{}).Error
 		}); err != nil {
 			t.Errorf("clean up claim fixtures: %v", err)
 		}
@@ -196,7 +196,7 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 				errorsFound <- err
 				return
 			}
-			if command == nil || command.ClaimToken == nil || command.Status != model.MatchingCommandProcessing {
+			if command == nil || command.ClaimToken == nil || command.Status != repository.MatchingCommandProcessing {
 				errorsFound <- errors.New("claim returned no processing command or token")
 				return
 			}
@@ -228,7 +228,7 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 	if err != nil || oldClaim == nil || oldClaim.ID != staleFixtureCommandID {
 		t.Fatalf("first stale-token claim = %+v, error=%v", oldClaim, err)
 	}
-	if err := db.Model(&model.MatchingCommand{}).Where("id = ?", oldClaim.ID).
+	if err := db.Model(&repository.MatchingCommand{}).Where("id = ?", oldClaim.ID).
 		Update("locked_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
 		t.Fatalf("expire command lease: %v", err)
 	}
@@ -241,11 +241,11 @@ func TestMatchingCommandPostgresConcurrentClaimAndStaleToken(t *testing.T) {
 	if err := commandRepo.Fail(ctx, oldClaim, "EXPIRED"); !errors.Is(err, repository.ErrMatchingCommandClaimLost) {
 		t.Fatalf("expired-token failure before reclaim = %v, want claim lost", err)
 	}
-	var expiredBeforeReclaim model.MatchingCommand
+	var expiredBeforeReclaim repository.MatchingCommand
 	if err := db.First(&expiredBeforeReclaim, "id = ?", oldClaim.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if expiredBeforeReclaim.Status != model.MatchingCommandProcessing || expiredBeforeReclaim.Attempts != oldClaim.Attempts ||
+	if expiredBeforeReclaim.Status != repository.MatchingCommandProcessing || expiredBeforeReclaim.Attempts != oldClaim.Attempts ||
 		expiredBeforeReclaim.ClaimToken == nil || *expiredBeforeReclaim.ClaimToken != *oldClaim.ClaimToken {
 		t.Fatalf("expired claim was modified before reclaim: %+v", expiredBeforeReclaim)
 	}
@@ -292,17 +292,17 @@ func TestMatchingCommandPostgresPartitionScopedClaimsAndDifferentPartitions(t *t
 	start := make(chan struct{})
 	results := make(chan struct {
 		partitionID int
-		command     *model.MatchingCommand
+		command     *repository.MatchingCommand
 		err         error
 	}, 2)
-	for _, ownerClaim := range []model.ExecutionPartitionClaim{claimA, claimB} {
+	for _, ownerClaim := range []domain.ExecutionPartitionClaim{claimA, claimB} {
 		ownerClaim := ownerClaim
 		go func() {
 			<-start
 			command, claimErr := commandRepo.ClaimNext(ctx, ownerClaim.PartitionID, ownerClaim.OwnerID, ownerClaim.FencingToken, time.Minute)
 			results <- struct {
 				partitionID int
-				command     *model.MatchingCommand
+				command     *repository.MatchingCommand
 				err         error
 			}{ownerClaim.PartitionID, command, claimErr}
 		}()
@@ -330,7 +330,7 @@ func TestMatchingCommandPostgresRejectsExpiredAndMissingPartitionOwnership(t *te
 	orderIDs := make([]uuid.UUID, 0, 1)
 	t.Cleanup(func() { cleanupMatchingCommandFixtures(t, db, orderIDs) })
 	commandID := createMatchingCommandFixture(t, db, &orderIDs, "partition-lease")
-	if err := db.Model(&model.PartitionOwnership{}).Where("partition_id = ?", claim.PartitionID).
+	if err := db.Model(&repository.PartitionOwnership{}).Where("partition_id = ?", claim.PartitionID).
 		Update("lease_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
 		t.Fatalf("expire partition ownership: %v", err)
 	}
@@ -338,7 +338,7 @@ func TestMatchingCommandPostgresRejectsExpiredAndMissingPartitionOwnership(t *te
 		t.Fatalf("expired partition claim = %+v, %v; want ownership lost", command, err)
 	}
 	assertMatchingCommandUnchanged(t, db, commandID)
-	if err := db.Where("partition_id = ?", claim.PartitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+	if err := db.Where("partition_id = ?", claim.PartitionID).Delete(&repository.PartitionOwnership{}).Error; err != nil {
 		t.Fatalf("delete partition ownership: %v", err)
 	}
 	if command, err := commandRepo.ClaimNext(ctx, claim.PartitionID, claim.OwnerID, claim.FencingToken, time.Minute); command != nil || !errors.Is(err, repository.ErrMatchingCommandPartitionOwnershipLost) {
@@ -362,7 +362,7 @@ func TestMatchingCommandPostgresPartitionTakeoverRacesClaim(t *testing.T) {
 	lockResult := make(chan error, 1)
 	go func() {
 		lockResult <- db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var ownership model.PartitionOwnership
+			var ownership repository.PartitionOwnership
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 				First(&ownership, "partition_id = ?", claim.PartitionID).Error; err != nil {
 				return err
@@ -419,10 +419,10 @@ func createMatchingCommandFixtureForSymbol(t *testing.T, db *gorm.DB, orderIDs *
 	price := int64(100)
 	fixtureTime := time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
 	acceptedAt := time.Now().UTC()
-	order := model.Order{
+	order := repository.Order{
 		ID: orderID, UserID: userID, IdempotencyKey: "matching-command-claim-fixture-" + key + "-" + uuid.NewString(),
-		RequestHash: "matching-command-claim-test", Symbol: symbol, Side: model.OrderSideBuy,
-		Type: model.OrderTypeLimit, TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusOpen,
+		RequestHash: "matching-command-claim-test", Symbol: symbol, Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeLimit, TimeInForce: repository.TimeInForceGTC, Status: repository.OrderStatusOpen,
 		Quantity: 1, LimitPricePaise: &price, ReservedCashPaise: 100, AcceptedAt: &acceptedAt, Version: 3,
 	}
 	if err := db.Create(&order).Error; err != nil {
@@ -432,9 +432,9 @@ func createMatchingCommandFixtureForSymbol(t *testing.T, db *gorm.DB, orderIDs *
 	if err != nil {
 		t.Fatalf("map matching command fixture symbol: %v", err)
 	}
-	command := model.MatchingCommand{
+	command := repository.MatchingCommand{
 		ID: uuid.New(), OrderID: orderID, Symbol: order.Symbol, PartitionID: partitionID,
-		Status:      model.MatchingCommandPending,
+		Status:      repository.MatchingCommandPending,
 		AvailableAt: fixtureTime, CreatedAt: fixtureTime, UpdatedAt: fixtureTime,
 	}
 	if err := db.Create(&command).Error; err != nil {
@@ -449,7 +449,7 @@ func acquireMatchingCommandPartition(
 	db *gorm.DB,
 	symbol string,
 	lease time.Duration,
-) model.ExecutionPartitionClaim {
+) domain.ExecutionPartitionClaim {
 	t.Helper()
 	partitionID, err := partition.NewDefaultMapper().PartitionID(symbol)
 	if err != nil {
@@ -462,11 +462,11 @@ func acquireMatchingCommandPartition(
 		t.Fatalf("acquire test partition %d: %v", partitionID, err)
 	}
 	t.Cleanup(func() {
-		if err := db.Where("partition_id = ?", partitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+		if err := db.Where("partition_id = ?", partitionID).Delete(&repository.PartitionOwnership{}).Error; err != nil {
 			t.Errorf("clean matching command partition ownership: %v", err)
 		}
 	})
-	return model.ExecutionPartitionClaim{PartitionID: partitionID, OwnerID: ownerID, FencingToken: ownership.FencingToken}
+	return domain.ExecutionPartitionClaim{PartitionID: partitionID, OwnerID: ownerID, FencingToken: ownership.FencingToken}
 }
 
 func symbolsForDifferentPartitions(t *testing.T) (string, string) {
@@ -496,10 +496,10 @@ func cleanupMatchingCommandFixtures(t *testing.T, db *gorm.DB, orderIDs []uuid.U
 		return
 	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("order_id IN ?", orderIDs).Delete(&model.MatchingCommand{}).Error; err != nil {
+		if err := tx.Where("order_id IN ?", orderIDs).Delete(&repository.MatchingCommand{}).Error; err != nil {
 			return err
 		}
-		return tx.Where("id IN ?", orderIDs).Delete(&model.Order{}).Error
+		return tx.Where("id IN ?", orderIDs).Delete(&repository.Order{}).Error
 	}); err != nil {
 		t.Errorf("clean matching command fixtures: %v", err)
 	}
@@ -507,11 +507,11 @@ func cleanupMatchingCommandFixtures(t *testing.T, db *gorm.DB, orderIDs []uuid.U
 
 func assertMatchingCommandUnchanged(t *testing.T, db *gorm.DB, commandID uuid.UUID) {
 	t.Helper()
-	var command model.MatchingCommand
+	var command repository.MatchingCommand
 	if err := db.First(&command, "id = ?", commandID).Error; err != nil {
 		t.Fatalf("load command after rejected claim: %v", err)
 	}
-	if command.Status != model.MatchingCommandPending || command.Attempts != 0 || command.ClaimToken != nil || command.ClaimedAt != nil || command.LockedUntil != nil {
+	if command.Status != repository.MatchingCommandPending || command.Attempts != 0 || command.ClaimToken != nil || command.ClaimedAt != nil || command.LockedUntil != nil {
 		t.Fatalf("rejected claim modified command: %+v", command)
 	}
 }
@@ -524,7 +524,7 @@ func cleanupPreviousMatchingCommandClaimFixtures(t *testing.T, db *gorm.DB) {
 			WHERE order_id IN (SELECT id FROM orders WHERE idempotency_key LIKE ?)`, prefix).Error; err != nil {
 			return err
 		}
-		return tx.Where("idempotency_key LIKE ?", prefix).Delete(&model.Order{}).Error
+		return tx.Where("idempotency_key LIKE ?", prefix).Delete(&repository.Order{}).Error
 	}); err != nil {
 		t.Fatalf("clean previous matching command claim fixtures: %v", err)
 	}

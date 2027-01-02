@@ -9,8 +9,9 @@ import (
 
 	"github.com/google/uuid"
 	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
+	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
+	model "github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 )
 
 type matchedExecutionStoreStub struct {
@@ -19,15 +20,15 @@ type matchedExecutionStoreStub struct {
 	sellFills     []model.Fill
 	called        bool
 	resultCreated bool
-	result        *repository.RecordedMatch
+	result        *model.RecordedMatch
 }
 
 func (s *matchedExecutionStoreStub) RecordMatch(
 	_ context.Context,
 	event *model.ExecutionEvent,
 	_ model.ExecutionPartitionClaim,
-	update repository.MatchOrderUpdater,
-) (*repository.RecordedMatch, error) {
+	update out.MatchOrderUpdater,
+) (*model.RecordedMatch, error) {
 	s.called = true
 	buy, sell := s.buy, s.sell
 	if err := update(&buy, &sell, s.buyFills, s.sellFills, time.Now().UTC()); err != nil {
@@ -36,7 +37,7 @@ func (s *matchedExecutionStoreStub) RecordMatch(
 	if s.result != nil {
 		return s.result, nil
 	}
-	return &repository.RecordedMatch{Event: *event, BuyOrder: buy, SellOrder: sell, Created: s.resultCreated}, nil
+	return &model.RecordedMatch{Event: *event, BuyOrder: buy, SellOrder: sell, Created: s.resultCreated}, nil
 }
 
 func TestExecutionServiceRecordsBothOrderLegs(t *testing.T) {

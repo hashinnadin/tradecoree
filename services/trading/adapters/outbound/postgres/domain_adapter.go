@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 
 	"gorm.io/gorm"
 )
@@ -17,27 +16,23 @@ import (
 // port. Each delegated write remains the same transaction-owning repository
 // operation; the adapter only translates values and error identities.
 type LegacyOrderStore interface {
-	CreateOrder(context.Context, *model.Order) error
-	CreateOrderWithWalletOperation(context.Context, *model.Order, *model.WalletOperation) error
-	CreateOrderWithPortfolioOperation(context.Context, *model.Order, *model.PortfolioOperation) error
-	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
-	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
-	GetOrderHistory(context.Context, uuid.UUID, OrderHistoryFilter) ([]model.Order, error)
+	CreateOrder(context.Context, *Order) error
+	CreateOrderWithWalletOperation(context.Context, *Order, *WalletOperation) error
+	CreateOrderWithPortfolioOperation(context.Context, *Order, *PortfolioOperation) error
+	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*Order, error)
+	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*Order, error)
+	GetOrderHistory(context.Context, uuid.UUID, OrderHistoryFilter) ([]Order, error)
 	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64) (bool, error)
 	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, *int64) (bool, error)
-	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus) (bool, error)
-	RecordFill(context.Context, uuid.UUID, uuid.UUID, *model.Fill, FillOrderUpdater) (*model.Order, bool, error)
-	GetExpiredOrders(context.Context, time.Time, int) ([]model.Order, error)
-	ExpireOrderIfVersion(context.Context, uuid.UUID, int64, model.OrderStatus, time.Time) (bool, error)
+	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, OrderStatus, OrderStatus) (bool, error)
+	RecordFill(context.Context, uuid.UUID, uuid.UUID, *Fill, FillOrderUpdater) (*Order, bool, error)
+	GetExpiredOrders(context.Context, time.Time, int) ([]Order, error)
+	ExpireOrderIfVersion(context.Context, uuid.UUID, int64, OrderStatus, time.Time) (bool, error)
 }
 
 type OrderPortAdapter struct{ repo LegacyOrderStore }
 
 func NewOrderPortAdapter(repo *OrderRepository) *OrderPortAdapter {
-	return &OrderPortAdapter{repo: repo}
-}
-
-func NewOrderStoreAdapter(repo LegacyOrderStore) *OrderPortAdapter {
 	return &OrderPortAdapter{repo: repo}
 }
 
@@ -106,8 +101,8 @@ func (a *OrderPortAdapter) GetOrderByIdempotencyKey(ctx context.Context, userID 
 
 func (a *OrderPortAdapter) GetOrderHistory(ctx context.Context, userID uuid.UUID, filter out.OrderHistoryFilter) ([]domain.Order, error) {
 	records, err := a.repo.GetOrderHistory(ctx, userID, OrderHistoryFilter{
-		Status: model.OrderStatus(filter.Status), Symbol: filter.Symbol, Side: model.OrderSide(filter.Side),
-		Type: model.OrderType(filter.Type), StartDate: filter.StartDate, EndDate: filter.EndDate,
+		Status: OrderStatus(filter.Status), Symbol: filter.Symbol, Side: OrderSide(filter.Side),
+		Type: OrderType(filter.Type), StartDate: filter.StartDate, EndDate: filter.EndDate,
 		Limit: filter.Limit, Offset: filter.Offset,
 	})
 	if err != nil {
@@ -131,13 +126,13 @@ func (a *OrderPortAdapter) ModifyOrderIfVersion(ctx context.Context, userID, ord
 }
 
 func (a *OrderPortAdapter) TransitionOrderIfVersion(ctx context.Context, userID, orderID uuid.UUID, version int64, from, to domain.OrderStatus) (bool, error) {
-	updated, err := a.repo.TransitionOrderIfVersion(ctx, userID, orderID, version, model.OrderStatus(from), model.OrderStatus(to))
+	updated, err := a.repo.TransitionOrderIfVersion(ctx, userID, orderID, version, OrderStatus(from), OrderStatus(to))
 	return updated, mapRepositoryError(err)
 }
 
 func (a *OrderPortAdapter) RecordFill(ctx context.Context, userID, orderID uuid.UUID, fill *domain.Fill, update out.FillOrderUpdater) (*domain.Order, bool, error) {
 	record := toFillRecord(fill)
-	order, created, err := a.repo.RecordFill(ctx, userID, orderID, &record, func(order *model.Order, fills []model.Fill, now time.Time) error {
+	order, created, err := a.repo.RecordFill(ctx, userID, orderID, &record, func(order *Order, fills []Fill, now time.Time) error {
 		domainOrder := fromOrderRecord(*order)
 		domainFills := make([]domain.Fill, len(fills))
 		for i := range fills {
@@ -170,12 +165,12 @@ func (a *OrderPortAdapter) GetExpiredOrders(ctx context.Context, now time.Time, 
 }
 
 func (a *OrderPortAdapter) ExpireOrderIfVersion(ctx context.Context, id uuid.UUID, version int64, from domain.OrderStatus, now time.Time) (bool, error) {
-	updated, err := a.repo.ExpireOrderIfVersion(ctx, id, version, model.OrderStatus(from), now)
+	updated, err := a.repo.ExpireOrderIfVersion(ctx, id, version, OrderStatus(from), now)
 	return updated, mapRepositoryError(err)
 }
 
 type LegacyExecutionStore interface {
-	RecordMatch(context.Context, *model.ExecutionEvent, model.ExecutionPartitionClaim, MatchOrderUpdater) (*RecordedMatch, error)
+	RecordMatch(context.Context, *ExecutionEvent, domain.ExecutionPartitionClaim, MatchOrderUpdater) (*RecordedMatch, error)
 }
 
 type ExecutionPortAdapter struct{ repo LegacyExecutionStore }
@@ -184,12 +179,8 @@ func NewExecutionPortAdapter(repo *OrderRepository) *ExecutionPortAdapter {
 	return &ExecutionPortAdapter{repo: repo}
 }
 
-func NewExecutionStoreAdapter(repo LegacyExecutionStore) *ExecutionPortAdapter {
-	return &ExecutionPortAdapter{repo: repo}
-}
-
 func (a *ExecutionPortAdapter) RecordMatch(ctx context.Context, event *domain.ExecutionEvent, claim domain.ExecutionPartitionClaim, update out.MatchOrderUpdater) (*domain.RecordedMatch, error) {
-	record, err := a.repo.RecordMatch(ctx, toExecutionRecord(event), model.ExecutionPartitionClaim(claim), func(buy, sell *model.Order, buyFills, sellFills []model.Fill, now time.Time) error {
+	record, err := a.repo.RecordMatch(ctx, toExecutionRecord(event), domain.ExecutionPartitionClaim(claim), func(buy, sell *Order, buyFills, sellFills []Fill, now time.Time) error {
 		dBuy, dSell := fromOrderRecord(*buy), fromOrderRecord(*sell)
 		dBuyFills, dSellFills := make([]domain.Fill, len(buyFills)), make([]domain.Fill, len(sellFills))
 		for i := range buyFills {
@@ -304,60 +295,59 @@ func clonePointer[T any](value *T) *T {
 	return &copy
 }
 
-func toOrderRecord(v *domain.Order) model.Order {
+func toOrderRecord(v *domain.Order) Order {
 	if v == nil {
-		return model.Order{}
+		return Order{}
 	}
-	return model.Order{ID: v.ID, UserID: v.UserID, IdempotencyKey: v.IdempotencyKey, RequestHash: v.RequestHash, Symbol: v.Symbol, Side: model.OrderSide(v.Side), Type: model.OrderType(v.Type), TimeInForce: model.TimeInForce(v.TimeInForce), ExpireAt: clonePointer(v.ExpireAt), Status: model.OrderStatus(v.Status), Quantity: v.Quantity, FilledQuantity: v.FilledQuantity, LimitPricePaise: clonePointer(v.LimitPricePaise), AverageFillPricePaise: clonePointer(v.AverageFillPricePaise), ReservedCashPaise: v.ReservedCashPaise, ReservedQuantity: v.ReservedQuantity, RejectCode: clonePointer(v.RejectCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt, AcceptedAt: clonePointer(v.AcceptedAt), ClosedAt: clonePointer(v.ClosedAt), Version: v.Version}
+	return Order{ID: v.ID, UserID: v.UserID, IdempotencyKey: v.IdempotencyKey, RequestHash: v.RequestHash, Symbol: v.Symbol, Side: OrderSide(v.Side), Type: OrderType(v.Type), TimeInForce: TimeInForce(v.TimeInForce), ExpireAt: clonePointer(v.ExpireAt), Status: OrderStatus(v.Status), Quantity: v.Quantity, FilledQuantity: v.FilledQuantity, LimitPricePaise: clonePointer(v.LimitPricePaise), AverageFillPricePaise: clonePointer(v.AverageFillPricePaise), ReservedCashPaise: v.ReservedCashPaise, ReservedQuantity: v.ReservedQuantity, RejectCode: clonePointer(v.RejectCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt, AcceptedAt: clonePointer(v.AcceptedAt), ClosedAt: clonePointer(v.ClosedAt), Version: v.Version}
 }
-func fromOrderRecord(v model.Order) domain.Order {
+func fromOrderRecord(v Order) domain.Order {
 	return domain.Order{ID: v.ID, UserID: v.UserID, IdempotencyKey: v.IdempotencyKey, RequestHash: v.RequestHash, Symbol: v.Symbol, Side: domain.OrderSide(v.Side), Type: domain.OrderType(v.Type), TimeInForce: domain.TimeInForce(v.TimeInForce), ExpireAt: clonePointer(v.ExpireAt), Status: domain.OrderStatus(v.Status), Quantity: v.Quantity, FilledQuantity: v.FilledQuantity, LimitPricePaise: clonePointer(v.LimitPricePaise), AverageFillPricePaise: clonePointer(v.AverageFillPricePaise), ReservedCashPaise: v.ReservedCashPaise, ReservedQuantity: v.ReservedQuantity, RejectCode: clonePointer(v.RejectCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt, AcceptedAt: clonePointer(v.AcceptedAt), ClosedAt: clonePointer(v.ClosedAt), Version: v.Version}
 }
-func toFillRecord(v *domain.Fill) model.Fill {
+func toFillRecord(v *domain.Fill) Fill {
 	if v == nil {
-		return model.Fill{}
+		return Fill{}
 	}
-	return model.Fill{ID: v.ID, ExecutionID: v.ExecutionID, CanonicalExecutionID: clonePointer(v.CanonicalExecutionID), OrderID: v.OrderID, Quantity: v.Quantity, PricePaise: v.PricePaise, ExecutedAt: v.ExecutedAt, CreatedAt: v.CreatedAt}
+	return Fill{ID: v.ID, ExecutionID: v.ExecutionID, CanonicalExecutionID: clonePointer(v.CanonicalExecutionID), OrderID: v.OrderID, Quantity: v.Quantity, PricePaise: v.PricePaise, ExecutedAt: v.ExecutedAt, CreatedAt: v.CreatedAt}
 }
-func fromFillRecord(v model.Fill) domain.Fill {
+func fromFillRecord(v Fill) domain.Fill {
 	return domain.Fill{ID: v.ID, ExecutionID: v.ExecutionID, CanonicalExecutionID: clonePointer(v.CanonicalExecutionID), OrderID: v.OrderID, Quantity: v.Quantity, PricePaise: v.PricePaise, ExecutedAt: v.ExecutedAt, CreatedAt: v.CreatedAt}
 }
-func toExecutionRecord(v *domain.ExecutionEvent) *model.ExecutionEvent {
+func toExecutionRecord(v *domain.ExecutionEvent) *ExecutionEvent {
 	if v == nil {
 		return nil
 	}
-	return &model.ExecutionEvent{ID: v.ID, Symbol: v.Symbol, BuyOrderID: v.BuyOrderID, SellOrderID: v.SellOrderID, Quantity: v.Quantity, PricePaise: v.PricePaise, NotionalPaise: v.NotionalPaise, ExecutedAt: v.ExecutedAt, CreatedAt: v.CreatedAt}
+	return &ExecutionEvent{ID: v.ID, Symbol: v.Symbol, BuyOrderID: v.BuyOrderID, SellOrderID: v.SellOrderID, Quantity: v.Quantity, PricePaise: v.PricePaise, NotionalPaise: v.NotionalPaise, ExecutedAt: v.ExecutedAt, CreatedAt: v.CreatedAt}
 }
-func fromExecutionRecord(v model.ExecutionEvent) domain.ExecutionEvent {
+func fromExecutionRecord(v ExecutionEvent) domain.ExecutionEvent {
 	return domain.ExecutionEvent{ID: v.ID, Symbol: v.Symbol, BuyOrderID: v.BuyOrderID, SellOrderID: v.SellOrderID, Quantity: v.Quantity, PricePaise: v.PricePaise, NotionalPaise: v.NotionalPaise, ExecutedAt: v.ExecutedAt, CreatedAt: v.CreatedAt}
 }
-func toWalletOperationRecord(v *domain.WalletOperation) model.WalletOperation {
+func toWalletOperationRecord(v *domain.WalletOperation) WalletOperation {
 	if v == nil {
-		return model.WalletOperation{}
+		return WalletOperation{}
 	}
-	return model.WalletOperation{ID: v.ID, OrderID: v.OrderID, UserID: v.UserID, Type: model.WalletOperationType(v.Type), Status: model.WalletOperationStatus(v.Status), AmountPaise: v.AmountPaise, IdempotencyKey: v.IdempotencyKey, Attempts: v.Attempts, AvailableAt: v.AvailableAt, LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	return WalletOperation{ID: v.ID, OrderID: v.OrderID, UserID: v.UserID, Type: WalletOperationType(v.Type), Status: WalletOperationStatus(v.Status), AmountPaise: v.AmountPaise, IdempotencyKey: v.IdempotencyKey, Attempts: v.Attempts, AvailableAt: v.AvailableAt, LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 }
-func fromWalletOperationRecord(v model.WalletOperation) domain.WalletOperation {
+func fromWalletOperationRecord(v WalletOperation) domain.WalletOperation {
 	return domain.WalletOperation{ID: v.ID, OrderID: v.OrderID, UserID: v.UserID, Type: domain.WalletOperationType(v.Type), Status: domain.WalletOperationStatus(v.Status), AmountPaise: v.AmountPaise, IdempotencyKey: v.IdempotencyKey, Attempts: v.Attempts, AvailableAt: v.AvailableAt, LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 }
-func toPortfolioOperationRecord(v *domain.PortfolioOperation) model.PortfolioOperation {
+func toPortfolioOperationRecord(v *domain.PortfolioOperation) PortfolioOperation {
 	if v == nil {
-		return model.PortfolioOperation{}
+		return PortfolioOperation{}
 	}
-	return model.PortfolioOperation{ID: v.ID, OrderID: v.OrderID, UserID: v.UserID, Type: model.PortfolioOperationType(v.Type), Status: model.PortfolioOperationStatus(v.Status), Symbol: v.Symbol, Quantity: v.Quantity, IdempotencyKey: v.IdempotencyKey, Attempts: v.Attempts, AvailableAt: v.AvailableAt, LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	return PortfolioOperation{ID: v.ID, OrderID: v.OrderID, UserID: v.UserID, Type: PortfolioOperationType(v.Type), Status: PortfolioOperationStatus(v.Status), Symbol: v.Symbol, Quantity: v.Quantity, IdempotencyKey: v.IdempotencyKey, Attempts: v.Attempts, AvailableAt: v.AvailableAt, LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 }
-func fromPortfolioOperationRecord(v model.PortfolioOperation) domain.PortfolioOperation {
+func fromPortfolioOperationRecord(v PortfolioOperation) domain.PortfolioOperation {
 	return domain.PortfolioOperation{ID: v.ID, OrderID: v.OrderID, UserID: v.UserID, Type: domain.PortfolioOperationType(v.Type), Status: domain.PortfolioOperationStatus(v.Status), Symbol: v.Symbol, Quantity: v.Quantity, IdempotencyKey: v.IdempotencyKey, Attempts: v.Attempts, AvailableAt: v.AvailableAt, LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 }
-func toMatchingCommandRecord(v *domain.MatchingCommand) model.MatchingCommand {
+func toMatchingCommandRecord(v *domain.MatchingCommand) MatchingCommand {
 	if v == nil {
-		return model.MatchingCommand{}
+		return MatchingCommand{}
 	}
-	return model.MatchingCommand{ID: v.ID, OrderID: v.OrderID, Symbol: v.Symbol, PartitionID: v.PartitionID, Status: model.MatchingCommandStatus(v.Status), Attempts: v.Attempts, AvailableAt: v.AvailableAt, ClaimedAt: clonePointer(v.ClaimedAt), LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), FinishedAt: clonePointer(v.FinishedAt), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
+	return MatchingCommand{ID: v.ID, OrderID: v.OrderID, Symbol: v.Symbol, PartitionID: v.PartitionID, Status: MatchingCommandStatus(v.Status), Attempts: v.Attempts, AvailableAt: v.AvailableAt, ClaimedAt: clonePointer(v.ClaimedAt), LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), FinishedAt: clonePointer(v.FinishedAt), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 }
-func fromMatchingCommandRecord(v model.MatchingCommand) domain.MatchingCommand {
+func fromMatchingCommandRecord(v MatchingCommand) domain.MatchingCommand {
 	return domain.MatchingCommand{ID: v.ID, OrderID: v.OrderID, Symbol: v.Symbol, PartitionID: v.PartitionID, Status: domain.MatchingCommandStatus(v.Status), Attempts: v.Attempts, AvailableAt: v.AvailableAt, ClaimedAt: clonePointer(v.ClaimedAt), LockedUntil: clonePointer(v.LockedUntil), ClaimToken: clonePointer(v.ClaimToken), LastErrorCode: clonePointer(v.LastErrorCode), FinishedAt: clonePointer(v.FinishedAt), CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt}
 }
 
-func ToDomainOrder(v model.Order) domain.Order      { return fromOrderRecord(v) }
-func ToPersistenceOrder(v domain.Order) model.Order { return toOrderRecord(&v) }
+func ToDomainOrder(v Order) domain.Order { return fromOrderRecord(v) }

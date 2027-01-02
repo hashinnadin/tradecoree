@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/grpcclient"
 	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	applicationworker "github.com/hashinnadin/TradeCore/services/trading/application/worker"
 	tradingv1 "github.com/hashinnadin/TradeCore/services/trading/gen/trading/v1"
@@ -93,7 +94,7 @@ func main() {
 	defer walletConn.Close()
 	walletWorker := applicationworker.NewWalletOperationWorker(
 		repository.NewWalletOperationStoreAdapter(walletOperationRepo),
-		service.NewWalletClientAdapter(walletClient), walletConfig.Timeout, walletConfig.Lease,
+		grpcclient.NewWalletClient(walletClient), walletConfig.Timeout, walletConfig.Lease,
 	)
 	portfolioConn, portfolioClient, err := service.DialPortfolioGRPC(portfolioConfig)
 	if err != nil {
@@ -102,7 +103,7 @@ func main() {
 	defer portfolioConn.Close()
 	portfolioWorker := applicationworker.NewPortfolioOperationWorker(
 		repository.NewPortfolioOperationStoreAdapter(portfolioOperationRepo),
-		service.NewPortfolioClientAdapter(portfolioClient), portfolioConfig.Timeout, portfolioConfig.Lease,
+		grpcclient.NewPortfolioClient(portfolioClient), portfolioConfig.Timeout, portfolioConfig.Lease,
 	)
 	port := os.Getenv("TRADING_GRPC_PORT")
 	if port == "" {

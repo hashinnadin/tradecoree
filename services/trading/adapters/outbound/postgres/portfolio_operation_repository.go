@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -21,17 +20,17 @@ func NewPortfolioOperationRepository(db *gorm.DB) *PortfolioOperationRepository 
 	return &PortfolioOperationRepository{db: db}
 }
 
-func (r *PortfolioOperationRepository) ClaimNext(ctx context.Context, lease time.Duration) (*model.PortfolioOperation, error) {
+func (r *PortfolioOperationRepository) ClaimNext(ctx context.Context, lease time.Duration) (*PortfolioOperation, error) {
 	if lease <= 0 {
 		return nil, errors.New("portfolio operation lease must be positive")
 	}
-	var claimed *model.PortfolioOperation
+	var claimed *PortfolioOperation
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var operation model.PortfolioOperation
+		var operation PortfolioOperation
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where(`(status = ? AND available_at <= clock_timestamp()) OR
 				(status = ? AND locked_until IS NOT NULL AND locked_until <= clock_timestamp())`,
-				model.PortfolioOperationPending, model.PortfolioOperationProcessing).
+				PortfolioOperationPending, PortfolioOperationProcessing).
 			Order("available_at ASC").Order("created_at ASC").Order("id ASC").First(&operation).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil
@@ -40,8 +39,8 @@ func (r *PortfolioOperationRepository) ClaimNext(ctx context.Context, lease time
 			return fmt.Errorf("select Portfolio operation to claim: %w", err)
 		}
 		token := uuid.New()
-		result := tx.Model(&model.PortfolioOperation{}).Where("id = ?", operation.ID).Updates(map[string]interface{}{
-			"status": model.PortfolioOperationProcessing, "attempts": gorm.Expr("attempts + 1"), "claim_token": token,
+		result := tx.Model(&PortfolioOperation{}).Where("id = ?", operation.ID).Updates(map[string]interface{}{
+			"status": PortfolioOperationProcessing, "attempts": gorm.Expr("attempts + 1"), "claim_token": token,
 			"locked_until": gorm.Expr("clock_timestamp() + (? * interval '1 microsecond')", lease.Microseconds()),
 			"updated_at":   gorm.Expr("clock_timestamp()"),
 		})
@@ -51,20 +50,20 @@ func (r *PortfolioOperationRepository) ClaimNext(ctx context.Context, lease time
 		if result.RowsAffected != 1 {
 			return errors.New("Portfolio operation claim affected no rows")
 		}
-		operation.Status, operation.Attempts, operation.ClaimToken = model.PortfolioOperationProcessing, operation.Attempts+1, &token
+		operation.Status, operation.Attempts, operation.ClaimToken = PortfolioOperationProcessing, operation.Attempts+1, &token
 		claimed = &operation
 		return nil
 	})
 	return claimed, err
 }
 
-func (r *PortfolioOperationRepository) Retry(ctx context.Context, operation *model.PortfolioOperation, code string, delay time.Duration) error {
+func (r *PortfolioOperationRepository) Retry(ctx context.Context, operation *PortfolioOperation, code string, delay time.Duration) error {
 	if operation == nil || operation.ClaimToken == nil || delay < 0 {
 		return errors.New("valid claimed operation and nonnegative delay are required")
 	}
-	result := r.db.WithContext(ctx).Model(&model.PortfolioOperation{}).
-		Where("id = ? AND status = ? AND claim_token = ?", operation.ID, model.PortfolioOperationProcessing, *operation.ClaimToken).
-		Updates(map[string]interface{}{"status": model.PortfolioOperationPending,
+	result := r.db.WithContext(ctx).Model(&PortfolioOperation{}).
+		Where("id = ? AND status = ? AND claim_token = ?", operation.ID, PortfolioOperationProcessing, *operation.ClaimToken).
+		Updates(map[string]interface{}{"status": PortfolioOperationPending,
 			"available_at": gorm.Expr("clock_timestamp() + (? * interval '1 microsecond')", delay.Microseconds()),
 			"locked_until": nil, "claim_token": nil, "last_error_code": code, "updated_at": gorm.Expr("clock_timestamp()")})
 	if result.Error != nil {
@@ -76,20 +75,20 @@ func (r *PortfolioOperationRepository) Retry(ctx context.Context, operation *mod
 	return nil
 }
 
-func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, operation *model.PortfolioOperation) error {
-	if operation == nil || operation.ClaimToken == nil || operation.Type != model.PortfolioOperationReserve {
+func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, operation *PortfolioOperation) error {
+	if operation == nil || operation.ClaimToken == nil || operation.Type != PortfolioOperationReserve {
 		return errors.New("a claimed Portfolio reservation is required")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after Portfolio reservation: %w", err)
 		}
-		var completed model.PortfolioOperation
+		var completed PortfolioOperation
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&completed, "id = ?", operation.ID).Error; err != nil {
 			return fmt.Errorf("load Portfolio reservation operation: %w", err)
 		}
-		if completed.Status == model.PortfolioOperationSucceeded {
+		if completed.Status == PortfolioOperationSucceeded {
 			if completed.OrderID != operation.OrderID || completed.UserID != operation.UserID ||
 				completed.Type != operation.Type || completed.Symbol != operation.Symbol ||
 				completed.Quantity != operation.Quantity || completed.IdempotencyKey != operation.IdempotencyKey {
@@ -97,7 +96,7 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 			}
 			return nil
 		}
-		var stored model.PortfolioOperation
+		var stored PortfolioOperation
 		if err := lockPortfolioOperation(tx, operation, &stored); err != nil {
 			return err
 		}
@@ -105,8 +104,8 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 			return err
 		}
 		switch order.Status {
-		case model.OrderStatusPending:
-			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusReserved); err != nil {
+		case OrderStatusPending:
+			if err := domain.ValidateOrderStatusTransition(order.Status, OrderStatusReserved); err != nil {
 				return err
 			}
 			var active bool
@@ -114,29 +113,29 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 				return fmt.Errorf("check order before marking reserved: %w", err)
 			}
 			if active {
-				result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
-					Updates(map[string]interface{}{"status": model.OrderStatusReserved, "reserved_quantity": stored.Quantity, "updated_at": gorm.Expr("clock_timestamp()"), "version": gorm.Expr("version + 1")})
+				result := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
+					Updates(map[string]interface{}{"status": OrderStatusReserved, "reserved_quantity": stored.Quantity, "updated_at": gorm.Expr("clock_timestamp()"), "version": gorm.Expr("version + 1")})
 				if result.Error != nil {
 					return fmt.Errorf("mark SELL order reserved: %w", result.Error)
 				}
 				if result.RowsAffected != 1 {
 					return errors.New("order changed while completing Portfolio reservation")
 				}
-				order.Status, order.ReservedQuantity = model.OrderStatusReserved, stored.Quantity
+				order.Status, order.ReservedQuantity = OrderStatusReserved, stored.Quantity
 				order.Version++
 				if err := activateReservedOrder(tx, &order); err != nil {
 					return err
 				}
-				if order.Status != model.OrderStatusOpen {
+				if order.Status != OrderStatusOpen {
 					return enqueuePortfolioRelease(tx, &order)
 				}
 				return nil
 			}
-			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusExpired); err != nil {
+			if err := domain.ValidateOrderStatusTransition(order.Status, OrderStatusExpired); err != nil {
 				return err
 			}
-			result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
-				Updates(map[string]interface{}{"status": model.OrderStatusExpired, "reserved_quantity": stored.Quantity,
+			result := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
+				Updates(map[string]interface{}{"status": OrderStatusExpired, "reserved_quantity": stored.Quantity,
 					"closed_at": gorm.Expr("clock_timestamp()"), "updated_at": gorm.Expr("clock_timestamp()"), "version": gorm.Expr("version + 1")})
 			if result.Error != nil {
 				return fmt.Errorf("expire order after late Portfolio reservation: %w", result.Error)
@@ -144,16 +143,16 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 			if result.RowsAffected != 1 {
 				return errors.New("order changed while applying late Portfolio reservation")
 			}
-			order.Status, order.ReservedQuantity = model.OrderStatusExpired, stored.Quantity
-		case model.OrderStatusReserved:
+			order.Status, order.ReservedQuantity = OrderStatusExpired, stored.Quantity
+		case OrderStatusReserved:
 			if order.ReservedQuantity != stored.Quantity {
 				return errors.New("stored share reservation does not match Portfolio operation")
 			}
 			if err := activateReservedOrder(tx, &order); err != nil {
 				return err
 			}
-		case model.OrderStatusCancelled, model.OrderStatusExpired, model.OrderStatusRejected:
-			result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
+		case OrderStatusCancelled, OrderStatusExpired, OrderStatusRejected:
+			result := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
 				Updates(map[string]interface{}{"reserved_quantity": stored.Quantity, "updated_at": gorm.Expr("clock_timestamp()"), "version": gorm.Expr("version + 1")})
 			if result.Error != nil {
 				return fmt.Errorf("record late Portfolio reservation: %w", result.Error)
@@ -165,46 +164,46 @@ func (r *PortfolioOperationRepository) CompleteReservation(ctx context.Context, 
 		default:
 			return fmt.Errorf("unexpected order status after Portfolio reservation: %s", order.Status)
 		}
-		if order.Status != model.OrderStatusOpen {
+		if order.Status != OrderStatusOpen {
 			return enqueuePortfolioRelease(tx, &order)
 		}
 		return nil
 	})
 }
 
-func (r *PortfolioOperationRepository) FailReservation(ctx context.Context, operation *model.PortfolioOperation, errorCode, rejectCode string) error {
-	if operation == nil || operation.ClaimToken == nil || operation.Type != model.PortfolioOperationReserve {
+func (r *PortfolioOperationRepository) FailReservation(ctx context.Context, operation *PortfolioOperation, errorCode, rejectCode string) error {
+	if operation == nil || operation.ClaimToken == nil || operation.Type != PortfolioOperationReserve {
 		return errors.New("a claimed Portfolio reservation is required")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after Portfolio reservation rejection: %w", err)
 		}
-		var stored model.PortfolioOperation
+		var stored PortfolioOperation
 		if err := lockPortfolioOperation(tx, operation, &stored); err != nil {
 			return err
 		}
-		if err := tx.Model(&model.PortfolioOperation{}).Where("id = ? AND claim_token = ?", stored.ID, *operation.ClaimToken).
-			Updates(map[string]interface{}{"status": model.PortfolioOperationPermanentFailure, "locked_until": nil, "claim_token": nil, "last_error_code": errorCode, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
+		if err := tx.Model(&PortfolioOperation{}).Where("id = ? AND claim_token = ?", stored.ID, *operation.ClaimToken).
+			Updates(map[string]interface{}{"status": PortfolioOperationPermanentFailure, "locked_until": nil, "claim_token": nil, "last_error_code": errorCode, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
 			return fmt.Errorf("mark Portfolio reservation permanently failed: %w", err)
 		}
-		if order.Status != model.OrderStatusPending {
+		if order.Status != OrderStatusPending {
 			return nil
 		}
 		var active bool
 		if err := tx.Raw("SELECT expire_at IS NULL OR expire_at > clock_timestamp() FROM orders WHERE id = ?", order.ID).Scan(&active).Error; err != nil {
 			return err
 		}
-		status := model.OrderStatusRejected
+		status := OrderStatusRejected
 		if !active {
-			status = model.OrderStatusExpired
+			status = OrderStatusExpired
 		}
 		updates := map[string]interface{}{"status": status, "closed_at": gorm.Expr("clock_timestamp()"), "updated_at": gorm.Expr("clock_timestamp()"), "version": gorm.Expr("version + 1")}
-		if status == model.OrderStatusRejected {
+		if status == OrderStatusRejected {
 			updates["reject_code"] = rejectCode
 		}
-		result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).Updates(updates)
+		result := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).Updates(updates)
 		if result.Error != nil {
 			return fmt.Errorf("reject order after Portfolio reservation failure: %w", result.Error)
 		}
@@ -215,16 +214,16 @@ func (r *PortfolioOperationRepository) FailReservation(ctx context.Context, oper
 	})
 }
 
-func (r *PortfolioOperationRepository) CompleteRelease(ctx context.Context, operation *model.PortfolioOperation) error {
-	if operation == nil || operation.ClaimToken == nil || operation.Type != model.PortfolioOperationRelease {
+func (r *PortfolioOperationRepository) CompleteRelease(ctx context.Context, operation *PortfolioOperation) error {
+	if operation == nil || operation.ClaimToken == nil || operation.Type != PortfolioOperationRelease {
 		return errors.New("a claimed Portfolio release is required")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after Portfolio release: %w", err)
 		}
-		var stored model.PortfolioOperation
+		var stored PortfolioOperation
 		if err := lockPortfolioOperation(tx, operation, &stored); err != nil {
 			return err
 		}
@@ -234,7 +233,7 @@ func (r *PortfolioOperationRepository) CompleteRelease(ctx context.Context, oper
 		if order.ReservedQuantity == 0 {
 			return nil
 		}
-		result := tx.Model(&model.Order{}).Where("id = ? AND reserved_quantity = ?", order.ID, stored.Quantity).
+		result := tx.Model(&Order{}).Where("id = ? AND reserved_quantity = ?", order.ID, stored.Quantity).
 			Updates(map[string]interface{}{"reserved_quantity": 0, "updated_at": gorm.Expr("clock_timestamp()"), "version": gorm.Expr("version + 1")})
 		if result.Error != nil {
 			return fmt.Errorf("clear released share reservation: %w", result.Error)
@@ -246,12 +245,12 @@ func (r *PortfolioOperationRepository) CompleteRelease(ctx context.Context, oper
 	})
 }
 
-func (r *PortfolioOperationRepository) FailPermanently(ctx context.Context, operation *model.PortfolioOperation, code string) error {
+func (r *PortfolioOperationRepository) FailPermanently(ctx context.Context, operation *PortfolioOperation, code string) error {
 	if operation == nil || operation.ClaimToken == nil {
 		return errors.New("a claimed Portfolio operation is required")
 	}
-	result := r.db.WithContext(ctx).Model(&model.PortfolioOperation{}).Where("id = ? AND status = ? AND claim_token = ?", operation.ID, model.PortfolioOperationProcessing, *operation.ClaimToken).
-		Updates(map[string]interface{}{"status": model.PortfolioOperationPermanentFailure, "locked_until": nil, "claim_token": nil, "last_error_code": code, "updated_at": gorm.Expr("clock_timestamp()")})
+	result := r.db.WithContext(ctx).Model(&PortfolioOperation{}).Where("id = ? AND status = ? AND claim_token = ?", operation.ID, PortfolioOperationProcessing, *operation.ClaimToken).
+		Updates(map[string]interface{}{"status": PortfolioOperationPermanentFailure, "locked_until": nil, "claim_token": nil, "last_error_code": code, "updated_at": gorm.Expr("clock_timestamp()")})
 	if result.Error != nil {
 		return fmt.Errorf("mark Portfolio operation permanently failed: %w", result.Error)
 	}
@@ -261,8 +260,8 @@ func (r *PortfolioOperationRepository) FailPermanently(ctx context.Context, oper
 	return nil
 }
 
-func lockPortfolioOperation(tx *gorm.DB, claim *model.PortfolioOperation, stored *model.PortfolioOperation) error {
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND status = ? AND claim_token = ?", claim.ID, model.PortfolioOperationProcessing, *claim.ClaimToken).First(stored).Error
+func lockPortfolioOperation(tx *gorm.DB, claim *PortfolioOperation, stored *PortfolioOperation) error {
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND status = ? AND claim_token = ?", claim.ID, PortfolioOperationProcessing, *claim.ClaimToken).First(stored).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrPortfolioOperationClaimLost
 	}
@@ -273,8 +272,8 @@ func lockPortfolioOperation(tx *gorm.DB, claim *model.PortfolioOperation, stored
 }
 
 func markPortfolioOperationSucceeded(tx *gorm.DB, id, token uuid.UUID) error {
-	result := tx.Model(&model.PortfolioOperation{}).Where("id = ? AND claim_token = ?", id, token).
-		Updates(map[string]interface{}{"status": model.PortfolioOperationSucceeded, "locked_until": nil, "claim_token": nil, "last_error_code": nil, "updated_at": gorm.Expr("clock_timestamp()")})
+	result := tx.Model(&PortfolioOperation{}).Where("id = ? AND claim_token = ?", id, token).
+		Updates(map[string]interface{}{"status": PortfolioOperationSucceeded, "locked_until": nil, "claim_token": nil, "last_error_code": nil, "updated_at": gorm.Expr("clock_timestamp()")})
 	if result.Error != nil {
 		return fmt.Errorf("complete Portfolio operation: %w", result.Error)
 	}
@@ -284,12 +283,12 @@ func markPortfolioOperationSucceeded(tx *gorm.DB, id, token uuid.UUID) error {
 	return nil
 }
 
-func enqueuePortfolioRelease(tx *gorm.DB, order *model.Order) error {
+func enqueuePortfolioRelease(tx *gorm.DB, order *Order) error {
 	if order == nil || order.ReservedQuantity <= 0 {
 		return nil
 	}
-	op := model.PortfolioOperation{OrderID: order.ID, UserID: order.UserID, Type: model.PortfolioOperationRelease,
-		Status: model.PortfolioOperationPending, Symbol: order.Symbol, Quantity: order.ReservedQuantity,
+	op := PortfolioOperation{OrderID: order.ID, UserID: order.UserID, Type: PortfolioOperationRelease,
+		Status: PortfolioOperationPending, Symbol: order.Symbol, Quantity: order.ReservedQuantity,
 		IdempotencyKey: "order:" + order.ID.String() + ":portfolio-release", AvailableAt: time.Now().UTC()}
 	if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "order_id"}, {Name: "operation_type"}}, DoNothing: true}).Create(&op).Error; err != nil {
 		return fmt.Errorf("enqueue Portfolio share release: %w", err)

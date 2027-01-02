@@ -6,16 +6,15 @@ import (
 
 	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 )
 
 type walletOperationStoreRepository interface {
-	ClaimNext(context.Context, time.Duration) (*model.WalletOperation, error)
-	Retry(context.Context, *model.WalletOperation, string, time.Duration) error
-	CompleteReservation(context.Context, *model.WalletOperation) error
-	FailReservation(context.Context, *model.WalletOperation, string, string) error
-	CompleteRelease(context.Context, *model.WalletOperation) error
-	FailPermanently(context.Context, *model.WalletOperation, string) error
+	ClaimNext(context.Context, time.Duration) (*WalletOperation, error)
+	Retry(context.Context, *WalletOperation, string, time.Duration) error
+	CompleteReservation(context.Context, *WalletOperation) error
+	FailReservation(context.Context, *WalletOperation, string, string) error
+	CompleteRelease(context.Context, *WalletOperation) error
+	FailPermanently(context.Context, *WalletOperation, string) error
 }
 
 // WalletOperationStoreAdapter translates the application-owned Wallet
@@ -64,7 +63,7 @@ func (a *WalletOperationStoreAdapter) FailPermanently(ctx context.Context, opera
 	return a.repo.FailPermanently(ctx, walletOperationRecordPointer(operation), code)
 }
 
-func walletOperationRecordPointer(operation *domain.WalletOperation) *model.WalletOperation {
+func walletOperationRecordPointer(operation *domain.WalletOperation) *WalletOperation {
 	if operation == nil {
 		return nil
 	}
@@ -73,12 +72,12 @@ func walletOperationRecordPointer(operation *domain.WalletOperation) *model.Wall
 }
 
 type portfolioOperationStoreRepository interface {
-	ClaimNext(context.Context, time.Duration) (*model.PortfolioOperation, error)
-	Retry(context.Context, *model.PortfolioOperation, string, time.Duration) error
-	CompleteReservation(context.Context, *model.PortfolioOperation) error
-	FailReservation(context.Context, *model.PortfolioOperation, string, string) error
-	CompleteRelease(context.Context, *model.PortfolioOperation) error
-	FailPermanently(context.Context, *model.PortfolioOperation, string) error
+	ClaimNext(context.Context, time.Duration) (*PortfolioOperation, error)
+	Retry(context.Context, *PortfolioOperation, string, time.Duration) error
+	CompleteReservation(context.Context, *PortfolioOperation) error
+	FailReservation(context.Context, *PortfolioOperation, string, string) error
+	CompleteRelease(context.Context, *PortfolioOperation) error
+	FailPermanently(context.Context, *PortfolioOperation, string) error
 }
 
 // PortfolioOperationStoreAdapter translates the application-owned Portfolio
@@ -127,7 +126,7 @@ func (a *PortfolioOperationStoreAdapter) FailPermanently(ctx context.Context, op
 	return a.repo.FailPermanently(ctx, portfolioOperationRecordPointer(operation), code)
 }
 
-func portfolioOperationRecordPointer(operation *domain.PortfolioOperation) *model.PortfolioOperation {
+func portfolioOperationRecordPointer(operation *domain.PortfolioOperation) *PortfolioOperation {
 	if operation == nil {
 		return nil
 	}

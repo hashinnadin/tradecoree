@@ -11,8 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
-	"gorm.io/gorm"
+	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
+	model "github.com/hashinnadin/TradeCore/services/trading/domain"
 )
 
 type fakeOrderStore struct {
@@ -26,7 +26,7 @@ type fakeOrderStore struct {
 	getOrderErr             error
 	historyErr              error
 	historyResult           []model.Order
-	historyFilter           repository.OrderHistoryFilter
+	historyFilter           out.OrderHistoryFilter
 	historyUserID           uuid.UUID
 	cancelErr               error
 	cancelConflictOrder     *model.Order
@@ -139,7 +139,7 @@ func (f *fakeOrderStore) GetOrderByIdempotencyKey(
 	}
 	order, exists := f.orders[fakeStoreKey(userID, key)]
 	if !exists {
-		return nil, gorm.ErrRecordNotFound
+		return nil, model.ErrNotFound
 	}
 	copy := *order
 	return &copy, nil
@@ -176,7 +176,7 @@ func (f *fakeOrderStore) GetOrderByUserID(
 			return &copy, nil
 		}
 	}
-	return nil, gorm.ErrRecordNotFound
+	return nil, model.ErrNotFound
 }
 
 func (f *fakeOrderStore) CancelOrderIfVersion(
@@ -299,7 +299,7 @@ func (f *fakeOrderStore) RecordFill(
 	userID uuid.UUID,
 	orderID uuid.UUID,
 	fill *model.Fill,
-	updateOrder repository.FillOrderUpdater,
+	updateOrder out.FillOrderUpdater,
 ) (*model.Order, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -313,7 +313,7 @@ func (f *fakeOrderStore) RecordFill(
 		}
 	}
 	if current == nil {
-		return nil, false, gorm.ErrRecordNotFound
+		return nil, false, model.ErrNotFound
 	}
 	if existing, ok := f.fills[fill.ExecutionID]; ok {
 		if existing.OrderID != fill.OrderID || existing.Quantity != fill.Quantity || existing.PricePaise != fill.PricePaise {
@@ -360,7 +360,7 @@ func (f *fakeOrderStore) RecordFill(
 func (f *fakeOrderStore) GetOrderHistory(
 	_ context.Context,
 	userID uuid.UUID,
-	filter repository.OrderHistoryFilter,
+	filter out.OrderHistoryFilter,
 ) ([]model.Order, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1971,20 +1971,21 @@ func TestGetOrderHistoryAcceptsAllSupportedStatuses(t *testing.T) {
 }
 
 func TestGetOrderHistoryPaginationDefaultsAndMaximum(t *testing.T) {
-	service := NewOrderService(newFakeOrderStore())
+	store := newFakeOrderStore()
+	service := NewOrderService(store)
 	userID := uuid.New()
 
 	if _, err := service.GetOrderHistory(context.Background(), userID, GetOrderHistoryRequest{}); err != nil {
 		t.Fatalf("default pagination request error = %v", err)
 	}
-	if got := service.orders.(*fakeOrderStore).historyFilter; got.Limit != defaultOrderHistoryLimit || got.Offset != 0 {
+	if got := store.historyFilter; got.Limit != defaultOrderHistoryLimit || got.Offset != 0 {
 		t.Fatalf("default pagination = limit %d offset %d", got.Limit, got.Offset)
 	}
 
 	if _, err := service.GetOrderHistory(context.Background(), userID, GetOrderHistoryRequest{Limit: 500}); err != nil {
 		t.Fatalf("maximum pagination request error = %v", err)
 	}
-	if got := service.orders.(*fakeOrderStore).historyFilter; got.Limit != maxOrderHistoryLimit {
+	if got := store.historyFilter; got.Limit != maxOrderHistoryLimit {
 		t.Fatalf("maximum limit = %d, want %d", got.Limit, maxOrderHistoryLimit)
 	}
 }

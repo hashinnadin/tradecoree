@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/migrations"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -53,15 +52,15 @@ func TestGetOrdersForRecoveryPostgres(t *testing.T) {
 	prefix := uuid.NewString()
 	createdAt := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Microsecond)
 	partialAverage := int64(510)
-	orders := []model.Order{
-		integrationOrder(prefix+"-pending", model.OrderStatusPending, 10, 0, createdAt),
-		integrationOrder(prefix+"-reserved", model.OrderStatusReserved, 10, 0, createdAt),
-		integrationOrder(prefix+"-open", model.OrderStatusOpen, 10, 0, createdAt),
-		integrationOrder(prefix+"-partial", model.OrderStatusPartiallyFilled, 10, 3, createdAt),
-		integrationOrder(prefix+"-filled", model.OrderStatusFilled, 10, 10, createdAt),
-		integrationOrder(prefix+"-cancelled", model.OrderStatusCancelled, 10, 0, createdAt),
-		integrationOrder(prefix+"-rejected", model.OrderStatusRejected, 10, 0, createdAt),
-		integrationOrder(prefix+"-expired", model.OrderStatusExpired, 10, 0, createdAt),
+	orders := []repository.Order{
+		integrationOrder(prefix+"-pending", repository.OrderStatusPending, 10, 0, createdAt),
+		integrationOrder(prefix+"-reserved", repository.OrderStatusReserved, 10, 0, createdAt),
+		integrationOrder(prefix+"-open", repository.OrderStatusOpen, 10, 0, createdAt),
+		integrationOrder(prefix+"-partial", repository.OrderStatusPartiallyFilled, 10, 3, createdAt),
+		integrationOrder(prefix+"-filled", repository.OrderStatusFilled, 10, 10, createdAt),
+		integrationOrder(prefix+"-cancelled", repository.OrderStatusCancelled, 10, 0, createdAt),
+		integrationOrder(prefix+"-rejected", repository.OrderStatusRejected, 10, 0, createdAt),
+		integrationOrder(prefix+"-expired", repository.OrderStatusExpired, 10, 0, createdAt),
 	}
 	orders[3].AverageFillPricePaise = &partialAverage
 	fullAverage := int64(500)
@@ -74,10 +73,10 @@ func TestGetOrdersForRecoveryPostgres(t *testing.T) {
 		ids[i] = orders[i].ID
 	}
 	t.Cleanup(func() {
-		_ = db.Where("order_id IN ?", ids).Delete(&model.Fill{}).Error
-		_ = db.Where("id IN ?", ids).Delete(&model.Order{}).Error
+		_ = db.Where("order_id IN ?", ids).Delete(&repository.Fill{}).Error
+		_ = db.Where("id IN ?", ids).Delete(&repository.Order{}).Error
 	})
-	fills := []model.Fill{
+	fills := []repository.Fill{
 		{ID: uuid.New(), ExecutionID: prefix + "-partial-exec", OrderID: orders[3].ID, Quantity: 3, PricePaise: 510, ExecutedAt: createdAt},
 		{ID: uuid.New(), ExecutionID: prefix + "-filled-exec", OrderID: orders[4].ID, Quantity: 10, PricePaise: 500, ExecutedAt: createdAt},
 	}
@@ -132,7 +131,7 @@ func TestGetOrdersForRecoveryPostgres(t *testing.T) {
 		t.Fatalf("empty fill aggregate = quantity %q, count %d; want 0, 0", got.FillQuantity, got.FillCount)
 	}
 
-	var stored []model.Order
+	var stored []repository.Order
 	if err := db.Where("id IN ?", ids).Order("id").Find(&stored).Error; err != nil {
 		t.Fatalf("reload recovery fixtures: %v", err)
 	}
@@ -140,7 +139,7 @@ func TestGetOrdersForRecoveryPostgres(t *testing.T) {
 		t.Fatalf("recovery changed fixture row count: got %d want %d", len(stored), len(orders))
 	}
 	for _, original := range orders {
-		var current model.Order
+		var current repository.Order
 		if err := db.First(&current, "id = ?", original.ID).Error; err != nil {
 			t.Fatalf("reload order %s: %v", original.ID, err)
 		}
@@ -150,11 +149,11 @@ func TestGetOrdersForRecoveryPostgres(t *testing.T) {
 	}
 }
 
-func integrationOrder(key string, status model.OrderStatus, quantity, filled int64, createdAt time.Time) model.Order {
-	return model.Order{
+func integrationOrder(key string, status repository.OrderStatus, quantity, filled int64, createdAt time.Time) repository.Order {
+	return repository.Order{
 		ID: uuid.New(), UserID: uuid.New(), IdempotencyKey: key,
-		RequestHash: "recovery-test-hash", Symbol: "INFY", Side: model.OrderSideBuy,
-		Type: model.OrderTypeMarket, TimeInForce: model.TimeInForceGTC,
+		RequestHash: "recovery-test-hash", Symbol: "INFY", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeMarket, TimeInForce: repository.TimeInForceGTC,
 		Status: status, Quantity: quantity, FilledQuantity: filled,
 		CreatedAt: createdAt, UpdatedAt: createdAt, Version: 1,
 	}

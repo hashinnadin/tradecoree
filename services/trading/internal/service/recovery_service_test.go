@@ -10,33 +10,33 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
+	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
+	model "github.com/hashinnadin/TradeCore/services/trading/domain"
 )
 
 type fakeRecoveryStore struct {
-	rows       []repository.RecoveryOrderRecord
+	rows       []out.RecoveryOrderRecord
 	cutoff     time.Time
 	pageErrors map[int]error
 	calls      int
-	cursors    []repository.RecoveryCursor
+	cursors    []out.RecoveryCursor
 }
 
 func (f *fakeRecoveryStore) GetOrdersForRecovery(
 	_ context.Context,
 	cutoff time.Time,
-	cursor repository.RecoveryCursor,
+	cursor out.RecoveryCursor,
 	limit int,
-) (repository.RecoveryOrderPage, error) {
+) (out.RecoveryOrderPage, error) {
 	f.calls++
 	f.cursors = append(f.cursors, cursor)
 	if err := f.pageErrors[f.calls]; err != nil {
-		return repository.RecoveryOrderPage{}, err
+		return out.RecoveryOrderPage{}, err
 	}
 	if cutoff.IsZero() {
 		cutoff = f.cutoff
 	}
-	rows := make([]repository.RecoveryOrderRecord, 0)
+	rows := make([]out.RecoveryOrderRecord, 0)
 	for _, row := range f.rows {
 		if !isRecoveryEligibleStatus(row.Order.Status) || row.Order.CreatedAt.After(cutoff) {
 			continue
@@ -56,13 +56,13 @@ func (f *fakeRecoveryStore) GetOrdersForRecovery(
 	if len(rows) > limit {
 		rows = rows[:limit]
 	}
-	return repository.RecoveryOrderPage{Cutoff: cutoff, Orders: rows}, nil
+	return out.RecoveryOrderPage{Cutoff: cutoff, Orders: rows}, nil
 }
 
 func TestRecoveryServiceClassifiesOrderAndFillConsistency(t *testing.T) {
 	created := time.Date(2026, time.November, 18, 10, 0, 0, 0, time.UTC)
 	store := &fakeRecoveryStore{cutoff: created.Add(time.Hour)}
-	store.rows = []repository.RecoveryOrderRecord{
+	store.rows = []out.RecoveryOrderRecord{
 		{Order: recoveryOrder("pending", model.OrderStatusPending, 10, 0, created), FillQuantity: "0"},
 		{Order: recoveryOrder("reserved", model.OrderStatusReserved, 10, 0, created), FillQuantity: "0"},
 		{Order: recoveryOrder("open", model.OrderStatusOpen, 10, 0, created), FillQuantity: "0"},
@@ -98,12 +98,12 @@ func TestRecoveryServiceUsesKeysetPaginationAndCutoff(t *testing.T) {
 	created := time.Date(2026, time.November, 18, 10, 0, 0, 0, time.UTC)
 	store := &fakeRecoveryStore{cutoff: created.Add(time.Hour)}
 	for i := range 5 {
-		store.rows = append(store.rows, repository.RecoveryOrderRecord{
+		store.rows = append(store.rows, out.RecoveryOrderRecord{
 			Order:        recoveryOrder(fmt.Sprintf("page-%d", i), model.OrderStatusOpen, 3, 0, created),
 			FillQuantity: "0",
 		})
 	}
-	store.rows = append(store.rows, repository.RecoveryOrderRecord{
+	store.rows = append(store.rows, out.RecoveryOrderRecord{
 		Order:        recoveryOrder("after-cutoff", model.OrderStatusOpen, 3, 0, created.Add(2*time.Hour)),
 		FillQuantity: "0",
 	})
@@ -135,7 +135,7 @@ func TestRecoveryServiceReportsPageErrorsAndPreservesPartialSummary(t *testing.T
 	created := time.Now().UTC()
 	store := &fakeRecoveryStore{cutoff: created.Add(time.Minute), pageErrors: map[int]error{2: errors.New("fill aggregate query failed")}}
 	for i := range 2 {
-		store.rows = append(store.rows, repository.RecoveryOrderRecord{
+		store.rows = append(store.rows, out.RecoveryOrderRecord{
 			Order:        recoveryOrder(fmt.Sprintf("error-page-%d", i), model.OrderStatusOpen, 5, 0, created),
 			FillQuantity: "0",
 		})
@@ -150,11 +150,11 @@ func TestRecoveryServiceIsReadOnlyAndSkipsTerminalOrders(t *testing.T) {
 	created := time.Now().UTC()
 	order := recoveryOrder("readonly", model.OrderStatusPartiallyFilled, 10, 2, created)
 	terminal := recoveryOrder("terminal-readonly", model.OrderStatusCancelled, 10, 0, created)
-	store := &fakeRecoveryStore{cutoff: created.Add(time.Second), rows: []repository.RecoveryOrderRecord{
+	store := &fakeRecoveryStore{cutoff: created.Add(time.Second), rows: []out.RecoveryOrderRecord{
 		{Order: order, FillQuantity: "2", FillCount: 1},
 		{Order: terminal, FillQuantity: "0"},
 	}}
-	before := append([]repository.RecoveryOrderRecord(nil), store.rows...)
+	before := append([]out.RecoveryOrderRecord(nil), store.rows...)
 	summary, err := NewRecoveryService(store, 10).Run(context.Background())
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -203,7 +203,7 @@ func TestClassifyRecoveryRecordReportsStatusAndQuantityViolations(t *testing.T) 
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := classifyRecoveryRecord(repository.RecoveryOrderRecord{
+			got := classifyRecoveryRecord(out.RecoveryOrderRecord{
 				Order: test.order, FillQuantity: test.fills, FillCount: test.count,
 			})
 			for _, finding := range got {
@@ -220,12 +220,12 @@ func TestRecoveryServiceBoundsFindingSamples(t *testing.T) {
 	created := time.Now().UTC()
 	store := &fakeRecoveryStore{cutoff: created.Add(time.Second)}
 	for i := range maxRecoveryFindingSamples + 2 {
-		store.rows = append(store.rows, repository.RecoveryOrderRecord{
+		store.rows = append(store.rows, out.RecoveryOrderRecord{
 			Order:        recoveryOrder(fmt.Sprintf("finding-%d", i), model.OrderStatusOpen, 5, 1, created),
 			FillQuantity: "0",
 		})
 	}
-	summary, err := NewRecoveryService(store, repository.MaxRecoveryBatchSize).Run(context.Background())
+	summary, err := NewRecoveryService(store, out.MaxRecoveryBatchSize).Run(context.Background())
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
 	}

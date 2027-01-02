@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 )
 
@@ -19,7 +18,7 @@ func TestPartitionOwnershipPostgresAcquireRenewReleaseAndTakeover(t *testing.T) 
 	ctx := context.Background()
 	partitionID := uniqueTestPartitionID()
 	t.Cleanup(func() {
-		if err := db.Where("partition_id = ?", partitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+		if err := db.Where("partition_id = ?", partitionID).Delete(&repository.PartitionOwnership{}).Error; err != nil {
 			t.Errorf("clean partition ownership fixture: %v", err)
 		}
 	})
@@ -42,7 +41,7 @@ func TestPartitionOwnershipPostgresAcquireRenewReleaseAndTakeover(t *testing.T) 
 		t.Fatalf("stale owner renewal error = %v, want lease lost", err)
 	}
 
-	if err := db.Model(&model.PartitionOwnership{}).Where("partition_id = ?", partitionID).
+	if err := db.Model(&repository.PartitionOwnership{}).Where("partition_id = ?", partitionID).
 		Update("lease_until", gorm.Expr("clock_timestamp() - interval '1 second'")).Error; err != nil {
 		t.Fatalf("expire partition lease: %v", err)
 	}
@@ -79,7 +78,7 @@ func TestPartitionOwnershipPostgresConcurrentAcquisitionHasSingleOwner(t *testin
 	ctx := context.Background()
 	partitionID := uniqueTestPartitionID()
 	t.Cleanup(func() {
-		if err := db.Where("partition_id = ?", partitionID).Delete(&model.PartitionOwnership{}).Error; err != nil {
+		if err := db.Where("partition_id = ?", partitionID).Delete(&repository.PartitionOwnership{}).Error; err != nil {
 			t.Errorf("clean concurrent partition fixture: %v", err)
 		}
 	})

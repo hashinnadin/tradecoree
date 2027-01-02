@@ -9,8 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
+	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/hashinnadin/TradeCore/services/trading/internal/service"
 	"github.com/hashinnadin/TradeCore/services/trading/migrations"
 	"gorm.io/gorm"
@@ -21,20 +21,20 @@ import (
 func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	db := openTradingTestDatabase(t)
 	repo := repository.NewOrderRepository(db)
-	orders := service.NewOrderService(repo)
+	orders := service.NewOrderService(repository.NewOrderPortAdapter(repo))
 	ctx := context.Background()
 	userID := uuid.New()
-	assertOrderConstraintRejects(t, db, model.Order{
+	assertOrderConstraintRejects(t, db, repository.Order{
 		ID: uuid.New(), UserID: userID, IdempotencyKey: "invalid-limit-" + uuid.NewString(),
-		RequestHash: "constraint-test-hash", Symbol: "INFY", Side: model.OrderSideBuy,
-		Type: model.OrderTypeLimit, Status: model.OrderStatusPending, Quantity: 1,
-		TimeInForce: model.TimeInForceGTC, Version: 1,
+		RequestHash: "constraint-test-hash", Symbol: "INFY", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeLimit, Status: repository.OrderStatusPending, Quantity: 1,
+		TimeInForce: repository.TimeInForceGTC, Version: 1,
 	})
-	assertOrderConstraintRejects(t, db, model.Order{
+	assertOrderConstraintRejects(t, db, repository.Order{
 		ID: uuid.New(), UserID: userID, IdempotencyKey: "invalid-filled-status-" + uuid.NewString(),
-		RequestHash: "constraint-test-hash", Symbol: "INFY", Side: model.OrderSideBuy,
-		Type: model.OrderTypeMarket, Status: model.OrderStatusFilled, Quantity: 1,
-		TimeInForce: model.TimeInForceGTC, Version: 1,
+		RequestHash: "constraint-test-hash", Symbol: "INFY", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeMarket, Status: repository.OrderStatusFilled, Quantity: 1,
+		TimeInForce: repository.TimeInForceGTC, Version: 1,
 	})
 	createdOrderIDs := make([]uuid.UUID, 0, 3)
 	t.Cleanup(func() {
@@ -42,48 +42,48 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 			return
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("order_id IN ?", createdOrderIDs).Delete(&model.WalletOperation{}).Error; err != nil {
+			if err := tx.Where("order_id IN ?", createdOrderIDs).Delete(&repository.WalletOperation{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("order_id IN ?", createdOrderIDs).Delete(&model.Fill{}).Error; err != nil {
+			if err := tx.Where("order_id IN ?", createdOrderIDs).Delete(&repository.Fill{}).Error; err != nil {
 				return err
 			}
-			return tx.Where("id IN ?", createdOrderIDs).Delete(&model.Order{}).Error
+			return tx.Where("id IN ?", createdOrderIDs).Delete(&repository.Order{}).Error
 		}); err != nil {
 			t.Errorf("clean up PostgreSQL fixtures: %v", err)
 		}
 	})
 
 	expiredAt := time.Now().UTC().Add(-time.Second)
-	expiredPending := model.Order{
+	expiredPending := repository.Order{
 		ID: uuid.New(), UserID: userID, IdempotencyKey: "expired-transition-" + uuid.NewString(),
-		RequestHash: "expired-transition-test", Symbol: "INFY", Side: model.OrderSideBuy,
-		Type: model.OrderTypeMarket, TimeInForce: model.TimeInForceGTD, ExpireAt: &expiredAt,
-		Status: model.OrderStatusPending, Quantity: 1, Version: 1,
+		RequestHash: "expired-transition-test", Symbol: "INFY", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeMarket, TimeInForce: repository.TimeInForceGTD, ExpireAt: &expiredAt,
+		Status: repository.OrderStatusPending, Quantity: 1, Version: 1,
 	}
 	if err := db.Create(&expiredPending).Error; err != nil {
 		t.Fatalf("create expired transition fixture: %v", err)
 	}
 	createdOrderIDs = append(createdOrderIDs, expiredPending.ID)
 	if _, err := repo.TransitionOrderIfVersion(ctx, userID, expiredPending.ID, expiredPending.Version,
-		expiredPending.Status, model.OrderStatusReserved); !errors.Is(err, repository.ErrOrderExpired) {
+		expiredPending.Status, repository.OrderStatusReserved); !errors.Is(err, repository.ErrOrderExpired) {
 		t.Fatalf("expired order transition error = %v, want repository.ErrOrderExpired", err)
 	}
-	if err := db.Delete(&model.Order{}, "id = ?", expiredPending.ID).Error; err != nil {
+	if err := db.Delete(&repository.Order{}, "id = ?", expiredPending.ID).Error; err != nil {
 		t.Fatalf("remove expired transition fixture: %v", err)
 	}
 
 	limitPrice := int64(1250)
 	created, err := orders.CreateOrder(ctx, service.CreateOrderRequest{
 		UserID: userID, IdempotencyKey: "postgres-persistence-main", Symbol: "INFY",
-		Side: model.OrderSideBuy, Type: model.OrderTypeLimit, Quantity: 10,
-		LimitPricePaise: &limitPrice, TimeInForce: model.TimeInForceGTC,
+		Side: repository.OrderSideBuy, Type: repository.OrderTypeLimit, Quantity: 10,
+		LimitPricePaise: &limitPrice, TimeInForce: repository.TimeInForceGTC,
 	})
 	if err != nil {
 		t.Fatalf("create order in PostgreSQL: %v", err)
 	}
 	createdOrderIDs = append(createdOrderIDs, created.ID)
-	if created.Status != model.OrderStatusPending || created.Version != 1 {
+	if created.Status != repository.OrderStatusPending || created.Version != 1 {
 		t.Fatalf("created order state = %s v%d, want PENDING v1", created.Status, created.Version)
 	}
 
@@ -92,8 +92,8 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 		t.Fatalf("get persisted order = %+v, err %v", loaded, err)
 	}
 	history, err := orders.GetOrderHistory(ctx, userID, service.GetOrderHistoryRequest{
-		Status: model.OrderStatusPending, Symbol: "INFY", Side: model.OrderSideBuy,
-		Type: model.OrderTypeLimit, Limit: 20,
+		Status: repository.OrderStatusPending, Symbol: "INFY", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeLimit, Limit: 20,
 	})
 	if err != nil || !containsOrder(history, created.ID) {
 		t.Fatalf("filtered order history = %v, err %v", orderIDs(history), err)
@@ -103,8 +103,8 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	// stored row instead of inserting a second order.
 	repeated, err := orders.CreateOrder(ctx, service.CreateOrderRequest{
 		UserID: userID, IdempotencyKey: "postgres-persistence-main", Symbol: "INFY",
-		Side: model.OrderSideBuy, Type: model.OrderTypeLimit, Quantity: 10,
-		LimitPricePaise: &limitPrice, TimeInForce: model.TimeInForceGTC,
+		Side: repository.OrderSideBuy, Type: repository.OrderTypeLimit, Quantity: 10,
+		LimitPricePaise: &limitPrice, TimeInForce: repository.TimeInForceGTC,
 	})
 	if err != nil || repeated.ID != created.ID {
 		t.Fatalf("idempotent create = %v, err %v; want original %s", repeated, err, created.ID)
@@ -120,32 +120,32 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 	if modified.UpdatedAt.IsZero() {
 		t.Fatalf("modify order did not persist updated_at: %+v", modified)
 	}
-	var queuedReservation model.WalletOperation
-	if err := db.Where("order_id = ? AND operation_type = ?", created.ID, model.WalletOperationReserve).First(&queuedReservation).Error; err != nil {
+	var queuedReservation repository.WalletOperation
+	if err := db.Where("order_id = ? AND operation_type = ?", created.ID, repository.WalletOperationReserve).First(&queuedReservation).Error; err != nil {
 		t.Fatalf("load modified reservation intent: %v", err)
 	}
-	if queuedReservation.AmountPaise != 15000 || queuedReservation.Status != model.WalletOperationPending {
+	if queuedReservation.AmountPaise != 15000 || queuedReservation.Status != repository.WalletOperationPending {
 		t.Fatalf("modified reservation intent = amount %d status %s", queuedReservation.AmountPaise, queuedReservation.Status)
 	}
 	cancelled, err := orders.CancelOrder(ctx, userID, created.ID)
-	if err != nil || cancelled.Status != model.OrderStatusCancelled || cancelled.Version != 3 {
+	if err != nil || cancelled.Status != repository.OrderStatusCancelled || cancelled.Version != 3 {
 		t.Fatalf("cancel order = %+v, err %v", cancelled, err)
 	}
 	if cancelled.ClosedAt == nil || cancelled.UpdatedAt.IsZero() {
 		t.Fatalf("cancel order did not persist closed_at/updated_at: %+v", cancelled)
 	}
 	storedCancelled, err := repo.GetOrderByID(ctx, created.ID)
-	if err != nil || storedCancelled.Status != model.OrderStatusCancelled || storedCancelled.Version != 3 {
+	if err != nil || storedCancelled.Status != repository.OrderStatusCancelled || storedCancelled.Version != 3 {
 		t.Fatalf("stored cancelled order = %+v, err %v", storedCancelled, err)
 	}
 
 	// Persist a partial execution and verify the fill row and aggregate are
 	// committed together. Replaying the same execution must not add a fill.
 	acceptedAt := time.Now().UTC()
-	market := model.Order{
+	market := repository.Order{
 		ID: uuid.New(), UserID: userID, IdempotencyKey: "postgres-persistence-fill",
-		RequestHash: "postgres-persistence-fill", Symbol: "TCS", Side: model.OrderSideBuy,
-		Type: model.OrderTypeMarket, TimeInForce: model.TimeInForceGTC, Status: model.OrderStatusOpen,
+		RequestHash: "postgres-persistence-fill", Symbol: "TCS", Side: repository.OrderSideBuy,
+		Type: repository.OrderTypeMarket, TimeInForce: repository.TimeInForceGTC, Status: repository.OrderStatusOpen,
 		Quantity: 10, AcceptedAt: &acceptedAt, Version: 1,
 	}
 	if err := db.Create(&market).Error; err != nil {
@@ -158,7 +158,7 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 		Quantity: 4, PricePaise: 1100,
 	}
 	partial, err := orders.RecordExecution(ctx, fillRequest)
-	if err != nil || partial.Status != model.OrderStatusPartiallyFilled || partial.FilledQuantity != 4 || partial.Version != open.Version+1 {
+	if err != nil || partial.Status != repository.OrderStatusPartiallyFilled || partial.FilledQuantity != 4 || partial.Version != open.Version+1 {
 		t.Fatalf("record partial execution = %+v, err %v", partial, err)
 	}
 	if partial.UpdatedAt.IsZero() {
@@ -172,21 +172,21 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 		t.Fatalf("repeat execution = %+v, err %v", duplicate, err)
 	}
 	var fillCount int64
-	if err := db.Model(&model.Fill{}).Where("order_id = ?", market.ID).Count(&fillCount).Error; err != nil || fillCount != 1 {
+	if err := db.Model(&repository.Fill{}).Where("order_id = ?", market.ID).Count(&fillCount).Error; err != nil || fillCount != 1 {
 		t.Fatalf("persisted fill count = %d, err %v; want 1", fillCount, err)
 	}
-	var fill model.Fill
+	var fill repository.Fill
 	if err := db.Where("order_id = ?", market.ID).First(&fill).Error; err != nil || fill.ExecutionID != fillRequest.ExecutionID || fill.Quantity != 4 || fill.PricePaise != 1100 {
 		t.Fatalf("persisted fill = %+v, err %v", fill, err)
 	}
 
 	// Insert an already expired row so expiry uses PostgreSQL's clock without sleeping.
 	expiry := time.Now().UTC().Add(-time.Second)
-	expiring := model.Order{
+	expiring := repository.Order{
 		ID: uuid.New(), UserID: userID, IdempotencyKey: "postgres-persistence-expiry",
-		RequestHash: "postgres-expiry-hash", Symbol: "WIPRO", Side: model.OrderSideSell,
-		Type: model.OrderTypeMarket, TimeInForce: model.TimeInForceGTD, ExpireAt: &expiry,
-		Status: model.OrderStatusPending, Quantity: 2, Version: 1,
+		RequestHash: "postgres-expiry-hash", Symbol: "WIPRO", Side: repository.OrderSideSell,
+		Type: repository.OrderTypeMarket, TimeInForce: repository.TimeInForceGTD, ExpireAt: &expiry,
+		Status: repository.OrderStatusPending, Quantity: 2, Version: 1,
 	}
 	if err := db.Create(&expiring).Error; err != nil {
 		t.Fatalf("create expiring order: %v", err)
@@ -197,22 +197,22 @@ func TestOrderServicePostgresPerFsistence(t *testing.T) {
 		t.Fatalf("expire order count = %d, err %v; want 1", expiredCount, err)
 	}
 	storedExpired, err := repo.GetOrderByID(ctx, expiring.ID)
-	if err != nil || storedExpired.Status != model.OrderStatusExpired || storedExpired.Version != expiring.Version+1 {
+	if err != nil || storedExpired.Status != repository.OrderStatusExpired || storedExpired.Version != expiring.Version+1 {
 		t.Fatalf("stored expired order = %+v, err %v", storedExpired, err)
 	}
 	if storedExpired.ClosedAt == nil || storedExpired.UpdatedAt.IsZero() {
 		t.Fatalf("expire order did not persist closed_at/updated_at: %+v", storedExpired)
 	}
 
-	recovery, err := service.NewRecoveryService(repo, 2).Run(ctx)
+	recovery, err := service.NewRecoveryService(repository.NewRecoveryStoreAdapter(repo), 2).Run(ctx)
 	if err != nil {
 		t.Fatalf("run PostgreSQL recovery: %v", err)
 	}
-	if recovery.ScannedOrders < 1 || recovery.CountsByStatus[model.OrderStatusPartiallyFilled] < 1 {
+	if recovery.ScannedOrders < 1 || recovery.CountsByStatus[repository.OrderStatusPartiallyFilled] < 1 {
 		t.Fatalf("recovery summary did not include partial order: %+v", recovery)
 	}
 	unchanged, err := repo.GetOrderByID(ctx, market.ID)
-	if err != nil || unchanged.Status != model.OrderStatusPartiallyFilled || unchanged.Version != partial.Version || unchanged.FilledQuantity != 4 {
+	if err != nil || unchanged.Status != repository.OrderStatusPartiallyFilled || unchanged.Version != partial.Version || unchanged.FilledQuantity != 4 {
 		t.Fatalf("recovery changed order state: %+v, err %v", unchanged, err)
 	}
 }
@@ -259,14 +259,14 @@ func openTradingTestDatabase(t *testing.T) *gorm.DB {
 	return db
 }
 
-func assertOrderConstraintRejects(t *testing.T, db *gorm.DB, order model.Order) {
+func assertOrderConstraintRejects(t *testing.T, db *gorm.DB, order repository.Order) {
 	t.Helper()
 	if err := db.Create(&order).Error; err == nil {
 		t.Fatalf("database accepted invalid order fixture: status=%s type=%s limit=%v filled=%d/%d", order.Status, order.Type, order.LimitPricePaise, order.FilledQuantity, order.Quantity)
 	}
 }
 
-func containsOrder(orders []model.Order, id uuid.UUID) bool {
+func containsOrder(orders []domain.Order, id uuid.UUID) bool {
 	for _, order := range orders {
 		if order.ID == id {
 			return true
@@ -275,7 +275,7 @@ func containsOrder(orders []model.Order, id uuid.UUID) bool {
 	return false
 }
 
-func orderIDs(orders []model.Order) []uuid.UUID {
+func orderIDs(orders []domain.Order) []uuid.UUID {
 	ids := make([]uuid.UUID, len(orders))
 	for i := range orders {
 		ids[i] = orders[i].ID

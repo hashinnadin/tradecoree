@@ -10,65 +10,64 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 )
 
 type walletOperationStoreStub struct {
-	claimed *model.WalletOperation
-	seen    *model.WalletOperation
+	claimed *WalletOperation
+	seen    *WalletOperation
 	err     error
 }
 
-func (s *walletOperationStoreStub) ClaimNext(context.Context, time.Duration) (*model.WalletOperation, error) {
+func (s *walletOperationStoreStub) ClaimNext(context.Context, time.Duration) (*WalletOperation, error) {
 	return s.claimed, s.err
 }
-func (s *walletOperationStoreStub) Retry(_ context.Context, op *model.WalletOperation, _ string, _ time.Duration) error {
+func (s *walletOperationStoreStub) Retry(_ context.Context, op *WalletOperation, _ string, _ time.Duration) error {
 	s.seen = op
 	return s.err
 }
-func (s *walletOperationStoreStub) CompleteReservation(_ context.Context, op *model.WalletOperation) error {
+func (s *walletOperationStoreStub) CompleteReservation(_ context.Context, op *WalletOperation) error {
 	s.seen = op
 	return s.err
 }
-func (s *walletOperationStoreStub) FailReservation(_ context.Context, op *model.WalletOperation, _, _ string) error {
+func (s *walletOperationStoreStub) FailReservation(_ context.Context, op *WalletOperation, _, _ string) error {
 	s.seen = op
 	return s.err
 }
-func (s *walletOperationStoreStub) CompleteRelease(_ context.Context, op *model.WalletOperation) error {
+func (s *walletOperationStoreStub) CompleteRelease(_ context.Context, op *WalletOperation) error {
 	s.seen = op
 	return s.err
 }
-func (s *walletOperationStoreStub) FailPermanently(_ context.Context, op *model.WalletOperation, _ string) error {
+func (s *walletOperationStoreStub) FailPermanently(_ context.Context, op *WalletOperation, _ string) error {
 	s.seen = op
 	return s.err
 }
 
 type portfolioOperationStoreStub struct {
-	claimed *model.PortfolioOperation
-	seen    *model.PortfolioOperation
+	claimed *PortfolioOperation
+	seen    *PortfolioOperation
 	err     error
 }
 
-func (s *portfolioOperationStoreStub) ClaimNext(context.Context, time.Duration) (*model.PortfolioOperation, error) {
+func (s *portfolioOperationStoreStub) ClaimNext(context.Context, time.Duration) (*PortfolioOperation, error) {
 	return s.claimed, s.err
 }
-func (s *portfolioOperationStoreStub) Retry(_ context.Context, op *model.PortfolioOperation, _ string, _ time.Duration) error {
+func (s *portfolioOperationStoreStub) Retry(_ context.Context, op *PortfolioOperation, _ string, _ time.Duration) error {
 	s.seen = op
 	return s.err
 }
-func (s *portfolioOperationStoreStub) CompleteReservation(_ context.Context, op *model.PortfolioOperation) error {
+func (s *portfolioOperationStoreStub) CompleteReservation(_ context.Context, op *PortfolioOperation) error {
 	s.seen = op
 	return s.err
 }
-func (s *portfolioOperationStoreStub) FailReservation(_ context.Context, op *model.PortfolioOperation, _, _ string) error {
+func (s *portfolioOperationStoreStub) FailReservation(_ context.Context, op *PortfolioOperation, _, _ string) error {
 	s.seen = op
 	return s.err
 }
-func (s *portfolioOperationStoreStub) CompleteRelease(_ context.Context, op *model.PortfolioOperation) error {
+func (s *portfolioOperationStoreStub) CompleteRelease(_ context.Context, op *PortfolioOperation) error {
 	s.seen = op
 	return s.err
 }
-func (s *portfolioOperationStoreStub) FailPermanently(_ context.Context, op *model.PortfolioOperation, _ string) error {
+func (s *portfolioOperationStoreStub) FailPermanently(_ context.Context, op *PortfolioOperation, _ string) error {
 	s.seen = op
 	return s.err
 }
@@ -77,9 +76,9 @@ func TestWalletOperationStoreAdapterMapsClaimAndPreservesLeaseFields(t *testing.
 	lockedUntil := time.Date(2026, 8, 9, 10, 11, 12, 0, time.UTC)
 	claimToken, userID, orderID := uuid.New(), uuid.New(), uuid.New()
 	lastError := "UNAVAILABLE"
-	record := &model.WalletOperation{
-		ID: uuid.New(), OrderID: orderID, UserID: userID, Type: model.WalletOperationReserve,
-		Status: model.WalletOperationProcessing, AmountPaise: 12345, IdempotencyKey: "wallet-op-key",
+	record := &WalletOperation{
+		ID: uuid.New(), OrderID: orderID, UserID: userID, Type: WalletOperationReserve,
+		Status: WalletOperationProcessing, AmountPaise: 12345, IdempotencyKey: "wallet-op-key",
 		Attempts: 4, AvailableAt: lockedUntil.Add(-time.Minute), LockedUntil: &lockedUntil,
 		ClaimToken: &claimToken, LastErrorCode: &lastError, CreatedAt: lockedUntil.Add(-time.Hour), UpdatedAt: lockedUntil,
 	}
@@ -110,9 +109,9 @@ func TestPortfolioOperationStoreAdapterMapsClaimAndPreservesLeaseFields(t *testi
 	lockedUntil := time.Date(2026, 9, 10, 11, 12, 13, 0, time.UTC)
 	claimToken, userID, orderID := uuid.New(), uuid.New(), uuid.New()
 	lastError := "DEADLINE_EXCEEDED"
-	record := &model.PortfolioOperation{
-		ID: uuid.New(), OrderID: orderID, UserID: userID, Type: model.PortfolioOperationRelease,
-		Status: model.PortfolioOperationProcessing, Symbol: "RELIANCE", Quantity: 12, IdempotencyKey: "portfolio-op-key",
+	record := &PortfolioOperation{
+		ID: uuid.New(), OrderID: orderID, UserID: userID, Type: PortfolioOperationRelease,
+		Status: PortfolioOperationProcessing, Symbol: "RELIANCE", Quantity: 12, IdempotencyKey: "portfolio-op-key",
 		Attempts: 3, AvailableAt: lockedUntil.Add(-time.Minute), LockedUntil: &lockedUntil,
 		ClaimToken: &claimToken, LastErrorCode: &lastError, CreatedAt: lockedUntil.Add(-time.Hour), UpdatedAt: lockedUntil,
 	}

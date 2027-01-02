@@ -1,4 +1,4 @@
-package service
+package grpcclient
 
 import (
 	"context"
@@ -7,11 +7,9 @@ import (
 
 	portfoliov1 "github.com/hashinnadin/TradeCore/services/portfolio/gen/portfolio/v1"
 	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/config"
 	walletv1 "github.com/hashinnadin/TradeCore/services/wallet/gen/wallet/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -26,17 +24,16 @@ type portfolioGRPCOperationsClient interface {
 	ReleaseShares(context.Context, *portfoliov1.ReleaseSharesRequest, ...grpc.CallOption) (*portfoliov1.ShareReservationResponse, error)
 }
 
-// WalletClientAdapter keeps protobuf, metadata, and gRPC status handling out
-// of the application worker while implementing its existing application port.
-type WalletClientAdapter struct{ client walletGRPCOperationsClient }
+// WalletClient implements the application-owned WalletClient port.
+type WalletClient struct{ client walletGRPCOperationsClient }
 
-func NewWalletClientAdapter(client walletGRPCOperationsClient) *WalletClientAdapter {
-	return &WalletClientAdapter{client: client}
+func NewWalletClient(client walletGRPCOperationsClient) *WalletClient {
+	return &WalletClient{client: client}
 }
 
-var _ out.WalletClient = (*WalletClientAdapter)(nil)
+var _ out.WalletClient = (*WalletClient)(nil)
 
-func (a *WalletClientAdapter) ReserveFunds(ctx context.Context, request out.WalletReservationRequest) error {
+func (a *WalletClient) ReserveFunds(ctx context.Context, request out.WalletReservationRequest) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "user-id", request.UserID.String())
 	_, err := a.client.ReserveFunds(ctx, &walletv1.ReserveFundsRequest{
 		OrderId: request.OrderID.String(), Amount: formatINR(request.AmountPaise), IdempotencyKey: request.IdempotencyKey,
@@ -44,7 +41,7 @@ func (a *WalletClientAdapter) ReserveFunds(ctx context.Context, request out.Wall
 	return classifyOperationClientError(err)
 }
 
-func (a *WalletClientAdapter) ReleaseFunds(ctx context.Context, request out.WalletReleaseRequest) error {
+func (a *WalletClient) ReleaseFunds(ctx context.Context, request out.WalletReleaseRequest) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "user-id", request.UserID.String())
 	_, err := a.client.ReleaseFunds(ctx, &walletv1.ReleaseFundsRequest{
 		OrderId: request.OrderID.String(), Amount: formatINR(request.AmountPaise), IdempotencyKey: request.IdempotencyKey,
@@ -52,17 +49,16 @@ func (a *WalletClientAdapter) ReleaseFunds(ctx context.Context, request out.Wall
 	return classifyOperationClientError(err)
 }
 
-// PortfolioClientAdapter keeps protobuf, metadata, and gRPC status handling
-// out of the application worker while implementing its existing application port.
-type PortfolioClientAdapter struct{ client portfolioGRPCOperationsClient }
+// PortfolioClient implements the application-owned PortfolioClient port.
+type PortfolioClient struct{ client portfolioGRPCOperationsClient }
 
-func NewPortfolioClientAdapter(client portfolioGRPCOperationsClient) *PortfolioClientAdapter {
-	return &PortfolioClientAdapter{client: client}
+func NewPortfolioClient(client portfolioGRPCOperationsClient) *PortfolioClient {
+	return &PortfolioClient{client: client}
 }
 
-var _ out.PortfolioClient = (*PortfolioClientAdapter)(nil)
+var _ out.PortfolioClient = (*PortfolioClient)(nil)
 
-func (a *PortfolioClientAdapter) ReserveShares(ctx context.Context, request out.PortfolioReservationRequest) error {
+func (a *PortfolioClient) ReserveShares(ctx context.Context, request out.PortfolioReservationRequest) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "user-id", request.UserID.String())
 	_, err := a.client.ReserveShares(ctx, &portfoliov1.ReserveSharesRequest{
 		OrderId: request.OrderID.String(), Symbol: request.Symbol, Quantity: request.Quantity, IdempotencyKey: request.IdempotencyKey,
@@ -70,7 +66,7 @@ func (a *PortfolioClientAdapter) ReserveShares(ctx context.Context, request out.
 	return classifyOperationClientError(err)
 }
 
-func (a *PortfolioClientAdapter) ReleaseShares(ctx context.Context, request out.PortfolioReleaseRequest) error {
+func (a *PortfolioClient) ReleaseShares(ctx context.Context, request out.PortfolioReleaseRequest) error {
 	ctx = metadata.AppendToOutgoingContext(ctx, "user-id", request.UserID.String())
 	_, err := a.client.ReleaseShares(ctx, &portfoliov1.ReleaseSharesRequest{
 		OrderId: request.OrderID.String(), IdempotencyKey: request.IdempotencyKey,
@@ -93,27 +89,4 @@ func classifyOperationClientError(err error) error {
 
 func formatINR(paise int64) string {
 	return strconv.FormatInt(paise/100, 10) + fmt.Sprintf(".%02d", paise%100)
-}
-
-// Dial functions remain here until the outbound gRPC clients move in Step 8.1.3.
-func DialWalletGRPC(cfg config.WalletGRPCConfig) (*grpc.ClientConn, walletv1.WalletServiceClient, error) {
-	if cfg.TLS == nil || cfg.Address == "" {
-		return nil, nil, fmt.Errorf("Wallet gRPC address and TLS configuration are required")
-	}
-	conn, err := grpc.NewClient(cfg.Address, grpc.WithTransportCredentials(credentials.NewTLS(cfg.TLS)))
-	if err != nil {
-		return nil, nil, fmt.Errorf("create Wallet gRPC client: %w", err)
-	}
-	return conn, walletv1.NewWalletServiceClient(conn), nil
-}
-
-func DialPortfolioGRPC(cfg config.PortfolioGRPCConfig) (*grpc.ClientConn, portfoliov1.PortfolioServiceClient, error) {
-	if cfg.TLS == nil || cfg.Address == "" {
-		return nil, nil, fmt.Errorf("Portfolio gRPC address and TLS configuration are required")
-	}
-	conn, err := grpc.NewClient(cfg.Address, grpc.WithTransportCredentials(credentials.NewTLS(cfg.TLS)))
-	if err != nil {
-		return nil, nil, fmt.Errorf("create Portfolio gRPC client: %w", err)
-	}
-	return conn, portfoliov1.NewPortfolioServiceClient(conn), nil
 }

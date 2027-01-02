@@ -5,11 +5,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashinnadin/TradeCore/services/trading/application/port/out"
 	"github.com/hashinnadin/TradeCore/services/trading/application/usecase"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-
-	repository "github.com/hashinnadin/TradeCore/services/trading/adapters/outbound/postgres"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 )
 
 var (
@@ -42,47 +40,33 @@ const (
 
 var indiaLocation = usecase.IndiaLocation()
 
-type OrderStore interface {
-	CreateOrder(context.Context, *model.Order) error
-	CreateOrderWithWalletOperation(context.Context, *model.Order, *model.WalletOperation) error
-	CreateOrderWithPortfolioOperation(context.Context, *model.Order, *model.PortfolioOperation) error
-	GetOrderByUserID(context.Context, uuid.UUID, uuid.UUID) (*model.Order, error)
-	GetOrderByIdempotencyKey(context.Context, uuid.UUID, string) (*model.Order, error)
-	GetOrderHistory(context.Context, uuid.UUID, repository.OrderHistoryFilter) ([]model.Order, error)
-	CancelOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64) (bool, error)
-	ModifyOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, int64, *int64, *int64) (bool, error)
-	TransitionOrderIfVersion(context.Context, uuid.UUID, uuid.UUID, int64, model.OrderStatus, model.OrderStatus) (bool, error)
-	RecordFill(context.Context, uuid.UUID, uuid.UUID, *model.Fill, repository.FillOrderUpdater) (*model.Order, bool, error)
-	GetExpiredOrders(context.Context, time.Time, int) ([]model.Order, error)
-	ExpireOrderIfVersion(context.Context, uuid.UUID, int64, model.OrderStatus, time.Time) (bool, error)
-}
+type OrderStore interface{ out.OrderRepository }
 
 type OrderService struct {
-	orders  OrderStore // retained for source-compatible legacy callers and tests
 	usecase *usecase.OrderUseCase
 }
 
 func NewOrderService(orders OrderStore) *OrderService {
-	return &OrderService{orders: orders, usecase: usecase.NewOrderUseCase(repository.NewOrderStoreAdapter(orders))}
+	return &OrderService{usecase: usecase.NewOrderUseCase(orders)}
 }
 
 type CreateOrderRequest struct {
 	UserID          uuid.UUID
 	IdempotencyKey  string
 	Symbol          string
-	Side            model.OrderSide
-	Type            model.OrderType
+	Side            domain.OrderSide
+	Type            domain.OrderType
 	Quantity        int64
 	LimitPricePaise *int64
-	TimeInForce     model.TimeInForce
+	TimeInForce     domain.TimeInForce
 	ExpireAt        *time.Time
 }
 
 type GetOrderHistoryRequest struct {
-	Status    model.OrderStatus
+	Status    domain.OrderStatus
 	Symbol    string
-	Side      model.OrderSide
-	Type      model.OrderType
+	Side      domain.OrderSide
+	Type      domain.OrderType
 	StartDate *time.Time
 	EndDate   *time.Time
 	Limit     int
@@ -102,69 +86,54 @@ type RecordExecutionRequest struct {
 	PricePaise  int64
 }
 
-func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderRequest) (*model.Order, error) {
+func (s *OrderService) CreateOrder(ctx context.Context, request CreateOrderRequest) (*domain.Order, error) {
 	order, err := s.usecase.CreateOrder(ctx, usecase.CreateOrderRequest{
 		UserID: request.UserID, IdempotencyKey: request.IdempotencyKey, Symbol: request.Symbol,
-		Side: domain.OrderSide(request.Side), Type: domain.OrderType(request.Type), Quantity: request.Quantity,
-		LimitPricePaise: request.LimitPricePaise, TimeInForce: domain.TimeInForce(request.TimeInForce), ExpireAt: request.ExpireAt,
+		Side: request.Side, Type: request.Type, Quantity: request.Quantity,
+		LimitPricePaise: request.LimitPricePaise, TimeInForce: request.TimeInForce, ExpireAt: request.ExpireAt,
 	})
-	return toLegacyOrder(order), err
+	return order, err
 }
 
 func (s *OrderService) ExpireOrders(ctx context.Context, now time.Time, limit int) (int, error) {
 	return s.usecase.ExpireOrders(ctx, now, limit)
 }
 
-func (s *OrderService) GetOrder(ctx context.Context, userID, orderID uuid.UUID) (*model.Order, error) {
+func (s *OrderService) GetOrder(ctx context.Context, userID, orderID uuid.UUID) (*domain.Order, error) {
 	order, err := s.usecase.GetOrder(ctx, userID, orderID)
-	return toLegacyOrder(order), err
+	return order, err
 }
 
-func (s *OrderService) GetOrderHistory(ctx context.Context, userID uuid.UUID, filters GetOrderHistoryRequest) ([]model.Order, error) {
+func (s *OrderService) GetOrderHistory(ctx context.Context, userID uuid.UUID, filters GetOrderHistoryRequest) ([]domain.Order, error) {
 	orders, err := s.usecase.GetOrderHistory(ctx, userID, usecase.GetOrderHistoryRequest{
-		Status: domain.OrderStatus(filters.Status), Symbol: filters.Symbol, Side: domain.OrderSide(filters.Side),
-		Type: domain.OrderType(filters.Type), StartDate: filters.StartDate, EndDate: filters.EndDate, Limit: filters.Limit, Offset: filters.Offset,
+		Status: filters.Status, Symbol: filters.Symbol, Side: filters.Side,
+		Type: filters.Type, StartDate: filters.StartDate, EndDate: filters.EndDate, Limit: filters.Limit, Offset: filters.Offset,
 	})
-	if err != nil {
-		return nil, err
-	}
-	result := make([]model.Order, len(orders))
-	for i := range orders {
-		result[i] = repository.ToPersistenceOrder(orders[i])
-	}
-	return result, nil
+	return orders, err
 }
 
-func (s *OrderService) CancelOrder(ctx context.Context, userID, orderID uuid.UUID) (*model.Order, error) {
+func (s *OrderService) CancelOrder(ctx context.Context, userID, orderID uuid.UUID) (*domain.Order, error) {
 	order, err := s.usecase.CancelOrder(ctx, userID, orderID)
-	return toLegacyOrder(order), err
+	return order, err
 }
 
-func (s *OrderService) TransitionOrder(ctx context.Context, userID, orderID uuid.UUID, expectedVersion int64, to model.OrderStatus) (*model.Order, error) {
-	order, err := s.usecase.TransitionOrder(ctx, userID, orderID, expectedVersion, domain.OrderStatus(to))
-	return toLegacyOrder(order), err
+func (s *OrderService) TransitionOrder(ctx context.Context, userID, orderID uuid.UUID, expectedVersion int64, to domain.OrderStatus) (*domain.Order, error) {
+	order, err := s.usecase.TransitionOrder(ctx, userID, orderID, expectedVersion, to)
+	return order, err
 }
 
-func (s *OrderService) ModifyOrder(ctx context.Context, userID, orderID uuid.UUID, expectedVersion int64, request ModifyOrderRequest) (*model.Order, error) {
+func (s *OrderService) ModifyOrder(ctx context.Context, userID, orderID uuid.UUID, expectedVersion int64, request ModifyOrderRequest) (*domain.Order, error) {
 	order, err := s.usecase.ModifyOrder(ctx, userID, orderID, expectedVersion, usecase.ModifyOrderRequest{Quantity: request.Quantity, LimitPricePaise: request.LimitPricePaise})
-	return toLegacyOrder(order), err
+	return order, err
 }
 
-func (s *OrderService) RecordExecution(ctx context.Context, request RecordExecutionRequest) (*model.Order, error) {
+func (s *OrderService) RecordExecution(ctx context.Context, request RecordExecutionRequest) (*domain.Order, error) {
 	order, err := s.usecase.RecordExecution(ctx, usecase.RecordExecutionRequest{UserID: request.UserID, OrderID: request.OrderID, ExecutionID: request.ExecutionID, Quantity: request.Quantity, PricePaise: request.PricePaise})
-	return toLegacyOrder(order), err
+	return order, err
 }
 
-func toLegacyOrder(order *domain.Order) *model.Order {
-	if order == nil {
-		return nil
-	}
-	record := repository.ToPersistenceOrder(*order)
-	return &record
-}
-
-func isOrderCancellable(status model.OrderStatus) bool {
-	return usecase.IsOrderCancellable(domain.OrderStatus(status))
+func isOrderCancellable(status domain.OrderStatus) bool {
+	return usecase.IsOrderCancellable(status)
 }
 func copyInt64(value *int64) *int64 {
 	if value == nil {
@@ -182,6 +151,6 @@ func validateOrderHistoryFilters(request GetOrderHistoryRequest) error {
 func hashCreateOrderRequest(request CreateOrderRequest) (string, error) {
 	return usecase.HashCreateOrderRequest(usecase.CreateOrderRequest{UserID: request.UserID, IdempotencyKey: request.IdempotencyKey, Symbol: request.Symbol, Side: domain.OrderSide(request.Side), Type: domain.OrderType(request.Type), Quantity: request.Quantity, LimitPricePaise: request.LimitPricePaise, TimeInForce: domain.TimeInForce(request.TimeInForce), ExpireAt: request.ExpireAt})
 }
-func resolveOrderExpiry(tif model.TimeInForce, requested *time.Time, now time.Time) (*time.Time, error) {
-	return usecase.ResolveOrderExpiry(domain.TimeInForce(tif), requested, now)
+func resolveOrderExpiry(tif domain.TimeInForce, requested *time.Time, now time.Time) (*time.Time, error) {
+	return usecase.ResolveOrderExpiry(tif, requested, now)
 }

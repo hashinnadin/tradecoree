@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -22,17 +21,17 @@ func NewWalletOperationRepository(db *gorm.DB) *WalletOperationRepository {
 // ClaimNext uses a row lock with SKIP LOCKED and a lease. Multiple service
 // replicas therefore claim different operations; expired leases recover work
 // abandoned by a crashed worker.
-func (r *WalletOperationRepository) ClaimNext(ctx context.Context, lease time.Duration) (*model.WalletOperation, error) {
+func (r *WalletOperationRepository) ClaimNext(ctx context.Context, lease time.Duration) (*WalletOperation, error) {
 	if lease <= 0 {
 		return nil, errors.New("wallet operation lease must be positive")
 	}
-	var claimed *model.WalletOperation
+	var claimed *WalletOperation
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var operation model.WalletOperation
+		var operation WalletOperation
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where(`(status = ? AND available_at <= clock_timestamp()) OR
 				(status = ? AND locked_until IS NOT NULL AND locked_until <= clock_timestamp())`,
-				model.WalletOperationPending, model.WalletOperationProcessing).
+				WalletOperationPending, WalletOperationProcessing).
 			Order("available_at ASC").Order("created_at ASC").Order("id ASC").
 			First(&operation).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -42,8 +41,8 @@ func (r *WalletOperationRepository) ClaimNext(ctx context.Context, lease time.Du
 			return fmt.Errorf("select wallet operation to claim: %w", err)
 		}
 		token := uuid.New()
-		result := tx.Model(&model.WalletOperation{}).Where("id = ?", operation.ID).Updates(map[string]interface{}{
-			"status":      model.WalletOperationProcessing,
+		result := tx.Model(&WalletOperation{}).Where("id = ?", operation.ID).Updates(map[string]interface{}{
+			"status":      WalletOperationProcessing,
 			"attempts":    gorm.Expr("attempts + 1"),
 			"claim_token": token,
 			"locked_until": gorm.Expr(
@@ -58,7 +57,7 @@ func (r *WalletOperationRepository) ClaimNext(ctx context.Context, lease time.Du
 		if result.RowsAffected != 1 {
 			return errors.New("wallet operation claim unexpectedly affected no rows")
 		}
-		operation.Status = model.WalletOperationProcessing
+		operation.Status = WalletOperationProcessing
 		operation.Attempts++
 		operation.ClaimToken = &token
 		claimed = &operation
@@ -70,14 +69,14 @@ func (r *WalletOperationRepository) ClaimNext(ctx context.Context, lease time.Du
 	return claimed, nil
 }
 
-func (r *WalletOperationRepository) Retry(ctx context.Context, operation *model.WalletOperation, errorCode string, delay time.Duration) error {
+func (r *WalletOperationRepository) Retry(ctx context.Context, operation *WalletOperation, errorCode string, delay time.Duration) error {
 	if operation == nil || operation.ClaimToken == nil || delay < 0 {
 		return errors.New("valid claimed operation and nonnegative delay are required")
 	}
-	result := r.db.WithContext(ctx).Model(&model.WalletOperation{}).
-		Where("id = ? AND status = ? AND claim_token = ?", operation.ID, model.WalletOperationProcessing, *operation.ClaimToken).
+	result := r.db.WithContext(ctx).Model(&WalletOperation{}).
+		Where("id = ? AND status = ? AND claim_token = ?", operation.ID, WalletOperationProcessing, *operation.ClaimToken).
 		Updates(map[string]interface{}{
-			"status":          model.WalletOperationPending,
+			"status":          WalletOperationPending,
 			"available_at":    gorm.Expr("clock_timestamp() + (? * interval '1 microsecond')", delay.Microseconds()),
 			"locked_until":    nil,
 			"claim_token":     nil,
@@ -95,21 +94,21 @@ func (r *WalletOperationRepository) Retry(ctx context.Context, operation *model.
 
 var ErrWalletOperationClaimLost = domain.ErrWalletOperationClaimLost
 
-func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, operation *model.WalletOperation) error {
-	if operation == nil || operation.ClaimToken == nil || operation.Type != model.WalletOperationReserve {
+func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, operation *WalletOperation) error {
+	if operation == nil || operation.ClaimToken == nil || operation.Type != WalletOperationReserve {
 		return errors.New("a claimed reservation operation is required")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after wallet reservation: %w", err)
 		}
-		var completed model.WalletOperation
+		var completed WalletOperation
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&completed, "id = ?", operation.ID).Error; err != nil {
 			return fmt.Errorf("load wallet reservation operation: %w", err)
 		}
-		if completed.Status == model.WalletOperationSucceeded {
+		if completed.Status == WalletOperationSucceeded {
 			if completed.OrderID != operation.OrderID || completed.UserID != operation.UserID ||
 				completed.Type != operation.Type || completed.AmountPaise != operation.AmountPaise ||
 				completed.IdempotencyKey != operation.IdempotencyKey {
@@ -117,26 +116,26 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 			}
 			return nil
 		}
-		var stored model.WalletOperation
+		var stored WalletOperation
 		if err := lockClaimedOperation(tx, operation, &stored); err != nil {
 			return err
 		}
 
 		updates := map[string]interface{}{
-			"status":          model.WalletOperationSucceeded,
+			"status":          WalletOperationSucceeded,
 			"locked_until":    nil,
 			"claim_token":     nil,
 			"last_error_code": nil,
 			"updated_at":      gorm.Expr("clock_timestamp()"),
 		}
-		if err := tx.Model(&model.WalletOperation{}).
+		if err := tx.Model(&WalletOperation{}).
 			Where("id = ? AND claim_token = ?", stored.ID, *operation.ClaimToken).Updates(updates).Error; err != nil {
 			return fmt.Errorf("complete wallet reservation operation: %w", err)
 		}
 
 		switch order.Status {
-		case model.OrderStatusPending:
-			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusReserved); err != nil {
+		case OrderStatusPending:
+			if err := domain.ValidateOrderStatusTransition(order.Status, OrderStatusReserved); err != nil {
 				return err
 			}
 			var active bool
@@ -144,9 +143,9 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 				return fmt.Errorf("check order before marking reserved: %w", err)
 			}
 			if active {
-				result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, model.OrderStatusPending, order.Version).
+				result := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, OrderStatusPending, order.Version).
 					Updates(map[string]interface{}{
-						"status":              model.OrderStatusReserved,
+						"status":              OrderStatusReserved,
 						"reserved_cash_paise": stored.AmountPaise,
 						"updated_at":          gorm.Expr("clock_timestamp()"),
 						"version":             gorm.Expr("version + 1"),
@@ -157,23 +156,23 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 				if result.RowsAffected != 1 {
 					return errors.New("order changed while completing wallet reservation")
 				}
-				order.Status = model.OrderStatusReserved
+				order.Status = OrderStatusReserved
 				order.ReservedCashPaise = stored.AmountPaise
 				order.Version++
 				if err := activateReservedOrder(tx, &order); err != nil {
 					return err
 				}
-				if order.Status != model.OrderStatusOpen {
+				if order.Status != OrderStatusOpen {
 					return enqueueReleaseOperation(tx, &order, "expired-reservation-compensation")
 				}
 				return nil
 			}
-			if err := model.ValidateOrderStatusTransition(order.Status, model.OrderStatusExpired); err != nil {
+			if err := domain.ValidateOrderStatusTransition(order.Status, OrderStatusExpired); err != nil {
 				return err
 			}
-			expired := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
+			expired := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
 				Updates(map[string]interface{}{
-					"status":              model.OrderStatusExpired,
+					"status":              OrderStatusExpired,
 					"reserved_cash_paise": stored.AmountPaise,
 					"closed_at":           gorm.Expr("clock_timestamp()"),
 					"updated_at":          gorm.Expr("clock_timestamp()"),
@@ -185,20 +184,20 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 			if expired.RowsAffected != 1 {
 				return errors.New("order changed while expiring after late reservation")
 			}
-			order.Status = model.OrderStatusExpired
+			order.Status = OrderStatusExpired
 			order.ReservedCashPaise = stored.AmountPaise
 			order.Version++
-		case model.OrderStatusReserved:
+		case OrderStatusReserved:
 			if order.ReservedCashPaise != stored.AmountPaise {
 				return errors.New("stored reservation amount does not match Wallet operation")
 			}
 			if err := activateReservedOrder(tx, &order); err != nil {
 				return err
 			}
-		case model.OrderStatusCancelled, model.OrderStatusExpired, model.OrderStatusRejected:
+		case OrderStatusCancelled, OrderStatusExpired, OrderStatusRejected:
 			// Wallet may have committed before a timeout or process crash. Record a
 			// compensating operation in this same transaction.
-			result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
+			result := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).
 				Updates(map[string]interface{}{
 					"reserved_cash_paise": stored.AmountPaise,
 					"updated_at":          gorm.Expr("clock_timestamp()"),
@@ -215,7 +214,7 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 		default:
 			return fmt.Errorf("unexpected order status after wallet reservation: %s", order.Status)
 		}
-		if order.Status != model.OrderStatusOpen {
+		if order.Status != OrderStatusOpen {
 			if err := enqueueReleaseOperation(tx, &order, "late-reservation-compensation"); err != nil {
 				return err
 			}
@@ -224,23 +223,23 @@ func (r *WalletOperationRepository) CompleteReservation(ctx context.Context, ope
 	})
 }
 
-func (r *WalletOperationRepository) FailReservation(ctx context.Context, operation *model.WalletOperation, errorCode, rejectCode string) error {
-	if operation == nil || operation.ClaimToken == nil || operation.Type != model.WalletOperationReserve {
+func (r *WalletOperationRepository) FailReservation(ctx context.Context, operation *WalletOperation, errorCode, rejectCode string) error {
+	if operation == nil || operation.ClaimToken == nil || operation.Type != WalletOperationReserve {
 		return errors.New("a claimed reservation operation is required")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after Wallet reservation rejection: %w", err)
 		}
-		var stored model.WalletOperation
+		var stored WalletOperation
 		if err := lockClaimedOperation(tx, operation, &stored); err != nil {
 			return err
 		}
-		if err := tx.Model(&model.WalletOperation{}).Where("id = ? AND claim_token = ?", stored.ID, *operation.ClaimToken).
+		if err := tx.Model(&WalletOperation{}).Where("id = ? AND claim_token = ?", stored.ID, *operation.ClaimToken).
 			Updates(map[string]interface{}{
-				"status":          model.WalletOperationPermanentFailure,
+				"status":          WalletOperationPermanentFailure,
 				"locked_until":    nil,
 				"claim_token":     nil,
 				"last_error_code": errorCode,
@@ -248,16 +247,16 @@ func (r *WalletOperationRepository) FailReservation(ctx context.Context, operati
 			}).Error; err != nil {
 			return fmt.Errorf("mark wallet reservation permanently failed: %w", err)
 		}
-		if order.Status != model.OrderStatusPending {
+		if order.Status != OrderStatusPending {
 			return nil
 		}
 		var active bool
 		if err := tx.Raw("SELECT expire_at IS NULL OR expire_at > clock_timestamp() FROM orders WHERE id = ?", order.ID).Scan(&active).Error; err != nil {
 			return err
 		}
-		status := model.OrderStatusRejected
+		status := OrderStatusRejected
 		if !active {
-			status = model.OrderStatusExpired
+			status = OrderStatusExpired
 		}
 		updates := map[string]interface{}{
 			"status":     status,
@@ -265,10 +264,10 @@ func (r *WalletOperationRepository) FailReservation(ctx context.Context, operati
 			"updated_at": gorm.Expr("clock_timestamp()"),
 			"version":    gorm.Expr("version + 1"),
 		}
-		if status == model.OrderStatusRejected {
+		if status == OrderStatusRejected {
 			updates["reject_code"] = rejectCode
 		}
-		result := tx.Model(&model.Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).Updates(updates)
+		result := tx.Model(&Order{}).Where("id = ? AND status = ? AND version = ?", order.ID, order.Status, order.Version).Updates(updates)
 		if result.Error != nil {
 			return fmt.Errorf("reject order after Wallet reservation failure: %w", result.Error)
 		}
@@ -279,26 +278,26 @@ func (r *WalletOperationRepository) FailReservation(ctx context.Context, operati
 	})
 }
 
-func (r *WalletOperationRepository) CompleteRelease(ctx context.Context, operation *model.WalletOperation) error {
-	if operation == nil || operation.ClaimToken == nil || operation.Type != model.WalletOperationRelease {
+func (r *WalletOperationRepository) CompleteRelease(ctx context.Context, operation *WalletOperation) error {
+	if operation == nil || operation.ClaimToken == nil || operation.Type != WalletOperationRelease {
 		return errors.New("a claimed release operation is required")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&order, "id = ?", operation.OrderID).Error; err != nil {
 			return fmt.Errorf("lock order after Wallet release: %w", err)
 		}
-		var stored model.WalletOperation
+		var stored WalletOperation
 		if err := lockClaimedOperation(tx, operation, &stored); err != nil {
 			return err
 		}
 		if order.ReservedCashPaise != stored.AmountPaise {
 			return fmt.Errorf("reserved cash mismatch after release: order=%d operation=%d", order.ReservedCashPaise, stored.AmountPaise)
 		}
-		if err := tx.Model(&model.WalletOperation{}).Where("id = ? AND claim_token = ?", stored.ID, *operation.ClaimToken).
+		if err := tx.Model(&WalletOperation{}).Where("id = ? AND claim_token = ?", stored.ID, *operation.ClaimToken).
 			Updates(map[string]interface{}{
-				"status":          model.WalletOperationSucceeded,
+				"status":          WalletOperationSucceeded,
 				"locked_until":    nil,
 				"claim_token":     nil,
 				"last_error_code": nil,
@@ -306,7 +305,7 @@ func (r *WalletOperationRepository) CompleteRelease(ctx context.Context, operati
 			}).Error; err != nil {
 			return fmt.Errorf("complete wallet release operation: %w", err)
 		}
-		result := tx.Model(&model.Order{}).Where("id = ? AND reserved_cash_paise = ?", order.ID, stored.AmountPaise).
+		result := tx.Model(&Order{}).Where("id = ? AND reserved_cash_paise = ?", order.ID, stored.AmountPaise).
 			Updates(map[string]interface{}{
 				"reserved_cash_paise": 0,
 				"updated_at":          gorm.Expr("clock_timestamp()"),
@@ -322,14 +321,14 @@ func (r *WalletOperationRepository) CompleteRelease(ctx context.Context, operati
 	})
 }
 
-func (r *WalletOperationRepository) FailPermanently(ctx context.Context, operation *model.WalletOperation, errorCode string) error {
+func (r *WalletOperationRepository) FailPermanently(ctx context.Context, operation *WalletOperation, errorCode string) error {
 	if operation == nil || operation.ClaimToken == nil {
 		return errors.New("a claimed wallet operation is required")
 	}
-	result := r.db.WithContext(ctx).Model(&model.WalletOperation{}).
-		Where("id = ? AND status = ? AND claim_token = ?", operation.ID, model.WalletOperationProcessing, *operation.ClaimToken).
+	result := r.db.WithContext(ctx).Model(&WalletOperation{}).
+		Where("id = ? AND status = ? AND claim_token = ?", operation.ID, WalletOperationProcessing, *operation.ClaimToken).
 		Updates(map[string]interface{}{
-			"status":          model.WalletOperationPermanentFailure,
+			"status":          WalletOperationPermanentFailure,
 			"locked_until":    nil,
 			"claim_token":     nil,
 			"last_error_code": errorCode,
@@ -344,9 +343,9 @@ func (r *WalletOperationRepository) FailPermanently(ctx context.Context, operati
 	return nil
 }
 
-func lockClaimedOperation(tx *gorm.DB, claimed *model.WalletOperation, stored *model.WalletOperation) error {
+func lockClaimedOperation(tx *gorm.DB, claimed *WalletOperation, stored *WalletOperation) error {
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("id = ? AND status = ? AND claim_token = ?", claimed.ID, model.WalletOperationProcessing, *claimed.ClaimToken).
+		Where("id = ? AND status = ? AND claim_token = ?", claimed.ID, WalletOperationProcessing, *claimed.ClaimToken).
 		First(stored).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrWalletOperationClaimLost

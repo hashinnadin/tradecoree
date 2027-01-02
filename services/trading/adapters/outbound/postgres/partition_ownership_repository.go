@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"gorm.io/gorm"
 )
 
@@ -31,13 +30,13 @@ func (r *PartitionOwnershipRepository) AcquirePartition(
 	partitionID int,
 	ownerID string,
 	lease time.Duration,
-) (*model.PartitionOwnership, error) {
+) (*PartitionOwnership, error) {
 	ownerID = strings.TrimSpace(ownerID)
 	if partitionID < 0 || ownerID == "" || lease <= 0 {
 		return nil, ErrInvalidPartitionLease
 	}
 
-	var ownership model.PartitionOwnership
+	var ownership PartitionOwnership
 	result := r.db.WithContext(ctx).Raw(`
 		INSERT INTO partition_ownership (
 			partition_id, owner_id, lease_until, fencing_token, created_at, updated_at
@@ -76,7 +75,7 @@ func (r *PartitionOwnershipRepository) RenewPartitionLease(
 	if partitionID < 0 || ownerID == "" || fencingToken <= 0 || lease <= 0 {
 		return ErrInvalidPartitionLease
 	}
-	result := r.db.WithContext(ctx).Model(&model.PartitionOwnership{}).
+	result := r.db.WithContext(ctx).Model(&PartitionOwnership{}).
 		Where(`partition_id = ? AND owner_id = ? AND fencing_token = ?
 			AND lease_until > clock_timestamp()`, partitionID, ownerID, fencingToken).
 		Updates(map[string]interface{}{
@@ -104,7 +103,7 @@ func (r *PartitionOwnershipRepository) ReleasePartition(
 	if partitionID < 0 || ownerID == "" || fencingToken <= 0 {
 		return ErrInvalidPartitionLease
 	}
-	result := r.db.WithContext(ctx).Model(&model.PartitionOwnership{}).
+	result := r.db.WithContext(ctx).Model(&PartitionOwnership{}).
 		Where("partition_id = ? AND owner_id = ? AND fencing_token = ? AND lease_until > clock_timestamp()",
 			partitionID, ownerID, fencingToken).
 		Updates(map[string]interface{}{

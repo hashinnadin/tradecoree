@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashinnadin/TradeCore/services/trading/domain"
 	"github.com/hashinnadin/TradeCore/services/trading/domain/matching/partition"
-	"github.com/hashinnadin/TradeCore/services/trading/internal/model"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -32,11 +31,11 @@ const (
 	WalletReleaseIdempotencySuffix = ":release"
 )
 
-var recoveryOrderStatuses = []model.OrderStatus{
-	model.OrderStatusPending,
-	model.OrderStatusReserved,
-	model.OrderStatusOpen,
-	model.OrderStatusPartiallyFilled,
+var recoveryOrderStatuses = []OrderStatus{
+	OrderStatusPending,
+	OrderStatusReserved,
+	OrderStatusOpen,
+	OrderStatusPartiallyFilled,
 }
 
 type OrderRepository struct {
@@ -53,7 +52,7 @@ func NewOrderRepository(db *gorm.DB, mappers ...*partition.Mapper) *OrderReposit
 }
 
 // CreateOrder stores a new order and identifies duplicate user-scoped keys.
-func (r *OrderRepository) CreateOrder(ctx context.Context, order *model.Order) error {
+func (r *OrderRepository) CreateOrder(ctx context.Context, order *Order) error {
 	if order == nil {
 		return errors.New("order cannot be nil")
 	}
@@ -72,14 +71,14 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, order *model.Order) e
 // together so a crash cannot leave an order without a durable Wallet request.
 func (r *OrderRepository) CreateOrderWithWalletOperation(
 	ctx context.Context,
-	order *model.Order,
-	operation *model.WalletOperation,
+	order *Order,
+	operation *WalletOperation,
 ) error {
 	if order == nil || operation == nil {
 		return errors.New("order and wallet operation are required")
 	}
 	if operation.OrderID != order.ID || operation.UserID != order.UserID ||
-		operation.Type != model.WalletOperationReserve || operation.AmountPaise <= 0 {
+		operation.Type != WalletOperationReserve || operation.AmountPaise <= 0 {
 		return errors.New("wallet reservation does not match order")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -98,12 +97,12 @@ func (r *OrderRepository) CreateOrderWithWalletOperation(
 
 // CreateOrderWithPortfolioOperation atomically stores a LIMIT SELL order and
 // its durable share-reservation intent.
-func (r *OrderRepository) CreateOrderWithPortfolioOperation(ctx context.Context, order *model.Order, operation *model.PortfolioOperation) error {
+func (r *OrderRepository) CreateOrderWithPortfolioOperation(ctx context.Context, order *Order, operation *PortfolioOperation) error {
 	if order == nil || operation == nil {
 		return errors.New("order and Portfolio operation are required")
 	}
-	if order.Side != model.OrderSideSell || order.Type != model.OrderTypeLimit || operation.OrderID != order.ID || operation.UserID != order.UserID ||
-		operation.Type != model.PortfolioOperationReserve || operation.Symbol != order.Symbol || operation.Quantity != order.Quantity || operation.Quantity <= 0 {
+	if order.Side != OrderSideSell || order.Type != OrderTypeLimit || operation.OrderID != order.ID || operation.UserID != order.UserID ||
+		operation.Type != PortfolioOperationReserve || operation.Symbol != order.Symbol || operation.Quantity != order.Quantity || operation.Quantity <= 0 {
 		return errors.New("Portfolio share reservation does not match LIMIT SELL order")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -121,12 +120,12 @@ func (r *OrderRepository) CreateOrderWithPortfolioOperation(ctx context.Context,
 }
 
 // GetOrderByID retrieves an order by its ID.
-func (r *OrderRepository) GetOrderByID(ctx context.Context, orderID uuid.UUID) (*model.Order, error) {
+func (r *OrderRepository) GetOrderByID(ctx context.Context, orderID uuid.UUID) (*Order, error) {
 	if orderID == uuid.Nil {
 		return nil, errors.New("order ID is required")
 	}
 
-	var order model.Order
+	var order Order
 	err := r.db.WithContext(ctx).First(&order, "id = ?", orderID).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -143,7 +142,7 @@ func (r *OrderRepository) GetOrderByUserID(
 	ctx context.Context,
 	orderID uuid.UUID,
 	userID uuid.UUID,
-) (*model.Order, error) {
+) (*Order, error) {
 	if orderID == uuid.Nil {
 		return nil, errors.New("order ID is required")
 	}
@@ -151,7 +150,7 @@ func (r *OrderRepository) GetOrderByUserID(
 		return nil, errors.New("user ID is required")
 	}
 
-	var order model.Order
+	var order Order
 	err := r.db.WithContext(ctx).
 		Where("id = ? AND user_id = ?", orderID, userID).
 		First(&order).Error
@@ -169,12 +168,12 @@ func (r *OrderRepository) GetOrderByUserID(
 func (r *OrderRepository) GetOrdersByUserID(
 	ctx context.Context,
 	userID uuid.UUID,
-) ([]model.Order, error) {
+) ([]Order, error) {
 	if userID == uuid.Nil {
 		return nil, errors.New("user ID is required")
 	}
 
-	var orders []model.Order
+	var orders []Order
 	err := r.db.WithContext(ctx).
 		Where("user_id = ?", userID).
 		Order("created_at DESC").
@@ -188,10 +187,10 @@ func (r *OrderRepository) GetOrdersByUserID(
 }
 
 type OrderHistoryFilter struct {
-	Status    model.OrderStatus
+	Status    OrderStatus
 	Symbol    string
-	Side      model.OrderSide
-	Type      model.OrderType
+	Side      OrderSide
+	Type      OrderType
 	StartDate *time.Time
 	EndDate   *time.Time
 	Limit     int
@@ -203,12 +202,12 @@ func (r *OrderRepository) GetOrderHistory(
 	ctx context.Context,
 	userID uuid.UUID,
 	filter OrderHistoryFilter,
-) ([]model.Order, error) {
+) ([]Order, error) {
 	if userID == uuid.Nil {
 		return nil, errors.New("user ID is required")
 	}
 
-	var orders []model.Order
+	var orders []Order
 	query := r.db.WithContext(ctx).Where("user_id = ?", userID)
 	if filter.Status != "" {
 		query = query.Where("status = ?", filter.Status)
@@ -249,7 +248,7 @@ type RecoveryCursor struct {
 }
 
 type RecoveryOrderRecord struct {
-	Order        model.Order
+	Order        Order
 	FillQuantity string
 	FillCount    int64
 }
@@ -282,7 +281,7 @@ func (r *OrderRepository) GetOrdersForRecovery(
 			page.Cutoff = cutoff
 		}
 
-		query := tx.Model(&model.Order{}).
+		query := tx.Model(&Order{}).
 			Where("status IN ? AND created_at <= ?", recoveryOrderStatuses, page.Cutoff)
 		if cursor.HasValue {
 			query = query.Where(
@@ -292,7 +291,7 @@ func (r *OrderRepository) GetOrdersForRecovery(
 				cursor.ID,
 			)
 		}
-		var orders []model.Order
+		var orders []Order
 		if err := query.Order("created_at ASC").Order("id ASC").Limit(limit).Find(&orders).Error; err != nil {
 			return fmt.Errorf("query recovery order page: %w", err)
 		}
@@ -315,7 +314,7 @@ func (r *OrderRepository) GetOrdersForRecovery(
 			FillQuantity string
 			FillCount    int64
 		}
-		if err := tx.Model(&model.Fill{}).
+		if err := tx.Model(&Fill{}).
 			Select("order_id, COALESCE(SUM(quantity), 0)::text AS fill_quantity, COUNT(*) AS fill_count").
 			Where("order_id IN ?", orderIDs).
 			Group("order_id").
@@ -343,7 +342,7 @@ func (r *OrderRepository) GetOrderByIdempotencyKey(
 	ctx context.Context,
 	userID uuid.UUID,
 	key string,
-) (*model.Order, error) {
+) (*Order, error) {
 	if userID == uuid.Nil {
 		return nil, errors.New("user ID is required")
 	}
@@ -351,7 +350,7 @@ func (r *OrderRepository) GetOrderByIdempotencyKey(
 		return nil, errors.New("idempotency key is required")
 	}
 
-	var order model.Order
+	var order Order
 	err := r.db.WithContext(ctx).
 		Where("user_id = ? AND idempotency_key = ?", userID, key).
 		First(&order).Error
@@ -366,7 +365,7 @@ func (r *OrderRepository) GetOrderByIdempotencyKey(
 }
 
 // UpdateOrder writes the order only if its version still matches the database.
-func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) error {
+func (r *OrderRepository) UpdateOrder(ctx context.Context, order *Order) error {
 	if order == nil {
 		return errors.New("order cannot be nil")
 	}
@@ -377,7 +376,7 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 		return errors.New("order version must be greater than zero")
 	}
 
-	var current model.Order
+	var current Order
 	if err := r.db.WithContext(ctx).Select("status", "version").First(&current, "id = ?", order.ID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return gorm.ErrRecordNotFound
@@ -388,14 +387,14 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 		return ErrOrderVersionConflict
 	}
 	if current.Status != order.Status {
-		if err := model.ValidateOrderStatusTransition(current.Status, order.Status); err != nil {
+		if err := domain.ValidateOrderStatusTransition(current.Status, order.Status); err != nil {
 			return err
 		}
 	}
 
 	updatedAt := time.Now().UTC()
 	result := r.db.WithContext(ctx).
-		Model(&model.Order{}).
+		Model(&Order{}).
 		Where("id = ? AND version = ? AND status = ?", order.ID, order.Version, current.Status).
 		Updates(map[string]interface{}{
 			"user_id":                  order.UserID,
@@ -423,7 +422,7 @@ func (r *OrderRepository) UpdateOrder(ctx context.Context, order *model.Order) e
 		return fmt.Errorf("update order: %w", result.Error)
 	}
 	if result.RowsAffected == 0 {
-		var existing model.Order
+		var existing Order
 		err := r.db.WithContext(ctx).Select("id").First(&existing, "id = ?", order.ID).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return gorm.ErrRecordNotFound
@@ -445,15 +444,15 @@ func (r *OrderRepository) GetExpiredOrders(
 	ctx context.Context,
 	_ time.Time,
 	limit int,
-) ([]model.Order, error) {
+) ([]Order, error) {
 	if limit <= 0 {
 		return nil, errors.New("expiry batch limit must be positive")
 	}
-	var orders []model.Order
+	var orders []Order
 	err := r.db.WithContext(ctx).
 		Where("time_in_force IN ? AND expire_at IS NOT NULL AND expire_at <= clock_timestamp() AND status IN ?",
-			[]model.TimeInForce{model.TimeInForceDay, model.TimeInForceGTD},
-			[]model.OrderStatus{model.OrderStatusPending, model.OrderStatusReserved, model.OrderStatusOpen, model.OrderStatusPartiallyFilled},
+			[]TimeInForce{TimeInForceDay, TimeInForceGTD},
+			[]OrderStatus{OrderStatusPending, OrderStatusReserved, OrderStatusOpen, OrderStatusPartiallyFilled},
 		).
 		Order("expire_at ASC").
 		Order("id ASC").
@@ -471,15 +470,15 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 	ctx context.Context,
 	orderID uuid.UUID,
 	expectedVersion int64,
-	from model.OrderStatus,
+	from OrderStatus,
 	_ time.Time,
 ) (bool, error) {
-	if err := model.ValidateOrderStatusTransition(from, model.OrderStatusExpired); err != nil {
+	if err := domain.ValidateOrderStatusTransition(from, OrderStatusExpired); err != nil {
 		return false, err
 	}
 	updated := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ?", orderID).First(&order).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -488,7 +487,7 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 			return err
 		}
 		if order.Version != expectedVersion || order.Status != from ||
-			(order.TimeInForce != model.TimeInForceDay && order.TimeInForce != model.TimeInForceGTD) ||
+			(order.TimeInForce != TimeInForceDay && order.TimeInForce != TimeInForceGTD) ||
 			order.ExpireAt == nil {
 			return nil
 		}
@@ -505,10 +504,10 @@ func (r *OrderRepository) ExpireOrderIfVersion(
 		if err := cancelUnclaimedPortfolioReservation(tx, order.ID); err != nil {
 			return err
 		}
-		result := tx.Model(&model.Order{}).
+		result := tx.Model(&Order{}).
 			Where("id = ? AND version = ? AND status = ?", order.ID, expectedVersion, from).
 			Updates(map[string]interface{}{
-				"status":     model.OrderStatusExpired,
+				"status":     OrderStatusExpired,
 				"closed_at":  gorm.Expr("clock_timestamp()"),
 				"updated_at": gorm.Expr("clock_timestamp()"),
 				"version":    gorm.Expr("version + 1"),
@@ -550,7 +549,7 @@ func (r *OrderRepository) CancelOrderIfVersion(
 ) (bool, error) {
 	updated := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND user_id = ?", orderID, userID).First(&order).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -558,7 +557,7 @@ func (r *OrderRepository) CancelOrderIfVersion(
 			}
 			return err
 		}
-		if order.Version != expectedVersion || model.ValidateOrderStatusTransition(order.Status, model.OrderStatusCancelled) != nil {
+		if order.Version != expectedVersion || domain.ValidateOrderStatusTransition(order.Status, OrderStatusCancelled) != nil {
 			return nil
 		}
 		if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
@@ -567,10 +566,10 @@ func (r *OrderRepository) CancelOrderIfVersion(
 		if err := cancelUnclaimedPortfolioReservation(tx, order.ID); err != nil {
 			return err
 		}
-		result := tx.Model(&model.Order{}).
+		result := tx.Model(&Order{}).
 			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, order.Status).
 			Updates(map[string]interface{}{
-				"status":     model.OrderStatusCancelled,
+				"status":     OrderStatusCancelled,
 				"closed_at":  gorm.Expr("clock_timestamp()"),
 				"updated_at": gorm.Expr("clock_timestamp()"),
 				"version":    gorm.Expr("version + 1"),
@@ -609,16 +608,16 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 	userID uuid.UUID,
 	orderID uuid.UUID,
 	expectedVersion int64,
-	from model.OrderStatus,
-	to model.OrderStatus,
+	from OrderStatus,
+	to OrderStatus,
 ) (bool, error) {
-	if err := model.ValidateOrderStatusTransition(from, to); err != nil {
+	if err := domain.ValidateOrderStatusTransition(from, to); err != nil {
 		return false, err
 	}
 
 	var updated bool
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND user_id = ?", orderID, userID).First(&order).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -629,7 +628,7 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 		if order.Version != expectedVersion || order.Status != from {
 			return nil
 		}
-		if to == model.OrderStatusReserved || to == model.OrderStatusOpen {
+		if to == OrderStatusReserved || to == OrderStatusOpen {
 			var stillValid bool
 			if err := tx.Raw("SELECT expire_at IS NULL OR expire_at > clock_timestamp() FROM orders WHERE id = ?", orderID).Scan(&stillValid).Error; err != nil {
 				return err
@@ -638,7 +637,7 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 				return ErrOrderExpired
 			}
 		}
-		if model.IsTerminalOrderStatus(to) {
+		if domain.IsTerminalOrderStatus(to) {
 			if err := cancelUnclaimedReservation(tx, order.ID); err != nil {
 				return err
 			}
@@ -651,13 +650,13 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 			"updated_at": gorm.Expr("clock_timestamp()"),
 			"version":    gorm.Expr("version + 1"),
 		}
-		if model.IsTerminalOrderStatus(to) {
+		if domain.IsTerminalOrderStatus(to) {
 			updates["closed_at"] = gorm.Expr("clock_timestamp()")
 		}
-		if to == model.OrderStatusOpen {
+		if to == OrderStatusOpen {
 			updates["accepted_at"] = gorm.Expr("clock_timestamp()")
 		}
-		result := tx.Model(&model.Order{}).
+		result := tx.Model(&Order{}).
 			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, from).
 			Updates(updates)
 		if result.Error != nil {
@@ -666,19 +665,19 @@ func (r *OrderRepository) TransitionOrderIfVersion(
 		if result.RowsAffected != 1 {
 			return nil
 		}
-		if to == model.OrderStatusOpen {
-			order.Status = model.OrderStatusOpen
+		if to == OrderStatusOpen {
+			order.Status = OrderStatusOpen
 			order.Version++
 			if err := createMatchingCommand(tx, &order); err != nil {
 				return fmt.Errorf("create matching command during order transition: %w", err)
 			}
 		}
-		if model.IsTerminalOrderStatus(to) && order.ReservedCashPaise > 0 {
+		if domain.IsTerminalOrderStatus(to) && order.ReservedCashPaise > 0 {
 			if err := enqueueReleaseOperation(tx, &order, string(to)); err != nil {
 				return err
 			}
 		}
-		if model.IsTerminalOrderStatus(to) && order.ReservedQuantity > 0 {
+		if domain.IsTerminalOrderStatus(to) && order.ReservedQuantity > 0 {
 			if err := enqueuePortfolioRelease(tx, &order); err != nil {
 				return err
 			}
@@ -707,7 +706,7 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 ) (bool, error) {
 	updated := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND user_id = ?", orderID, userID).First(&order).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -715,19 +714,19 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 			}
 			return err
 		}
-		if order.Version != expectedVersion || order.Status != model.OrderStatusPending {
+		if order.Version != expectedVersion || order.Status != OrderStatusPending {
 			return nil
 		}
-		if order.Side == model.OrderSideBuy && order.Type == model.OrderTypeLimit {
-			var operation model.WalletOperation
+		if order.Side == OrderSideBuy && order.Type == OrderTypeLimit {
+			var operation WalletOperation
 			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-				Where("order_id = ? AND operation_type = ?", orderID, model.WalletOperationReserve).
+				Where("order_id = ? AND operation_type = ?", orderID, WalletOperationReserve).
 				First(&operation).Error
 			if err == nil {
-				if operation.Status != model.WalletOperationPending || operation.Attempts != 0 || reserveAmountPaise == nil {
+				if operation.Status != WalletOperationPending || operation.Attempts != 0 || reserveAmountPaise == nil {
 					return nil
 				}
-				if err := tx.Model(&model.WalletOperation{}).Where("id = ?", operation.ID).
+				if err := tx.Model(&WalletOperation{}).Where("id = ?", operation.ID).
 					Updates(map[string]interface{}{"amount_paise": *reserveAmountPaise, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
 					return fmt.Errorf("update queued Wallet reservation amount: %w", err)
 				}
@@ -735,22 +734,22 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 				return err
 			}
 		}
-		if order.Side == model.OrderSideSell && order.Type == model.OrderTypeLimit {
-			var operation model.PortfolioOperation
-			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ? AND operation_type = ?", orderID, model.PortfolioOperationReserve).First(&operation).Error
+		if order.Side == OrderSideSell && order.Type == OrderTypeLimit {
+			var operation PortfolioOperation
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ? AND operation_type = ?", orderID, PortfolioOperationReserve).First(&operation).Error
 			if err == nil {
-				if operation.Status != model.PortfolioOperationPending || operation.Attempts != 0 {
+				if operation.Status != PortfolioOperationPending || operation.Attempts != 0 {
 					return nil
 				}
-				if err := tx.Model(&model.PortfolioOperation{}).Where("id = ?", operation.ID).Updates(map[string]interface{}{"quantity": quantity, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
+				if err := tx.Model(&PortfolioOperation{}).Where("id = ?", operation.ID).Updates(map[string]interface{}{"quantity": quantity, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
 					return fmt.Errorf("update queued Portfolio reservation quantity: %w", err)
 				}
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
 		}
-		result := tx.Model(&model.Order{}).
-			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, model.OrderStatusPending).
+		result := tx.Model(&Order{}).
+			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, expectedVersion, OrderStatusPending).
 			Updates(map[string]interface{}{
 				"quantity":          quantity,
 				"limit_price_paise": limitPricePaise,
@@ -770,9 +769,9 @@ func (r *OrderRepository) ModifyOrderIfVersion(
 }
 
 func cancelUnclaimedReservation(tx *gorm.DB, orderID uuid.UUID) error {
-	var operation model.WalletOperation
+	var operation WalletOperation
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("order_id = ? AND operation_type = ?", orderID, model.WalletOperationReserve).
+		Where("order_id = ? AND operation_type = ?", orderID, WalletOperationReserve).
 		First(&operation).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
@@ -782,11 +781,11 @@ func cancelUnclaimedReservation(tx *gorm.DB, orderID uuid.UUID) error {
 	}
 	// A never-claimed operation is known not to have reached Wallet. Once
 	// claimed, leave it retryable: its previous remote result may be unknown.
-	if operation.Status == model.WalletOperationPending && operation.Attempts == 0 {
-		if err := tx.Model(&model.WalletOperation{}).
-			Where("id = ? AND status = ? AND attempts = 0", operation.ID, model.WalletOperationPending).
+	if operation.Status == WalletOperationPending && operation.Attempts == 0 {
+		if err := tx.Model(&WalletOperation{}).
+			Where("id = ? AND status = ? AND attempts = 0", operation.ID, WalletOperationPending).
 			Updates(map[string]interface{}{
-				"status":     model.WalletOperationCancelled,
+				"status":     WalletOperationCancelled,
 				"updated_at": gorm.Expr("clock_timestamp()"),
 			}).Error; err != nil {
 			return fmt.Errorf("cancel unclaimed Wallet reservation: %w", err)
@@ -796,32 +795,32 @@ func cancelUnclaimedReservation(tx *gorm.DB, orderID uuid.UUID) error {
 }
 
 func cancelUnclaimedPortfolioReservation(tx *gorm.DB, orderID uuid.UUID) error {
-	var operation model.PortfolioOperation
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ? AND operation_type = ?", orderID, model.PortfolioOperationReserve).First(&operation).Error
+	var operation PortfolioOperation
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ? AND operation_type = ?", orderID, PortfolioOperationReserve).First(&operation).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("load Portfolio reservation operation: %w", err)
 	}
-	if operation.Status == model.PortfolioOperationPending && operation.Attempts == 0 {
-		if err := tx.Model(&model.PortfolioOperation{}).Where("id = ? AND status = ? AND attempts = 0", operation.ID, model.PortfolioOperationPending).
-			Updates(map[string]interface{}{"status": model.PortfolioOperationCancelled, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
+	if operation.Status == PortfolioOperationPending && operation.Attempts == 0 {
+		if err := tx.Model(&PortfolioOperation{}).Where("id = ? AND status = ? AND attempts = 0", operation.ID, PortfolioOperationPending).
+			Updates(map[string]interface{}{"status": PortfolioOperationCancelled, "updated_at": gorm.Expr("clock_timestamp()")}).Error; err != nil {
 			return fmt.Errorf("cancel unclaimed Portfolio reservation: %w", err)
 		}
 	}
 	return nil
 }
 
-func enqueueReleaseOperation(tx *gorm.DB, order *model.Order, _ string) error {
+func enqueueReleaseOperation(tx *gorm.DB, order *Order, _ string) error {
 	if order == nil || order.ReservedCashPaise <= 0 {
 		return nil
 	}
-	operation := model.WalletOperation{
+	operation := WalletOperation{
 		OrderID:        order.ID,
 		UserID:         order.UserID,
-		Type:           model.WalletOperationRelease,
-		Status:         model.WalletOperationPending,
+		Type:           WalletOperationRelease,
+		Status:         WalletOperationPending,
 		AmountPaise:    order.ReservedCashPaise,
 		IdempotencyKey: WalletReserveIdempotencyPrefix + order.ID.String() + WalletReleaseIdempotencySuffix,
 		AvailableAt:    time.Now().UTC(),
@@ -835,7 +834,7 @@ func enqueueReleaseOperation(tx *gorm.DB, order *model.Order, _ string) error {
 	return nil
 }
 
-type FillOrderUpdater func(order *model.Order, priorFills []model.Fill, databaseNow time.Time) error
+type FillOrderUpdater func(order *Order, priorFills []Fill, databaseNow time.Time) error
 
 // RecordFill locks the order, deduplicates the execution, and commits the fill
 // with its order aggregate update in one database transaction.
@@ -843,9 +842,9 @@ func (r *OrderRepository) RecordFill(
 	ctx context.Context,
 	userID uuid.UUID,
 	orderID uuid.UUID,
-	fill *model.Fill,
+	fill *Fill,
 	updateOrder FillOrderUpdater,
-) (*model.Order, bool, error) {
+) (*Order, bool, error) {
 	if fill == nil {
 		return nil, false, errors.New("fill cannot be nil")
 	}
@@ -856,17 +855,17 @@ func (r *OrderRepository) RecordFill(
 		return nil, false, errors.New("fill order ID does not match target order")
 	}
 
-	var resultingOrder *model.Order
+	var resultingOrder *Order
 	created := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var order model.Order
+		var order Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id = ? AND user_id = ?", orderID, userID).
 			First(&order).Error; err != nil {
 			return err
 		}
 
-		var existing model.Fill
+		var existing Fill
 		err := tx.Where("execution_id = ?", fill.ExecutionID).First(&existing).Error
 		if err == nil {
 			if !sameExecution(&existing, fill) {
@@ -879,7 +878,7 @@ func (r *OrderRepository) RecordFill(
 			return fmt.Errorf("check duplicate execution: %w", err)
 		}
 
-		var priorFills []model.Fill
+		var priorFills []Fill
 		if err := tx.Where("order_id = ?", orderID).Find(&priorFills).Error; err != nil {
 			return fmt.Errorf("load prior fills: %w", err)
 		}
@@ -893,7 +892,7 @@ func (r *OrderRepository) RecordFill(
 		if err := updateOrder(&order, priorFills, databaseNow); err != nil {
 			return err
 		}
-		if err := model.ValidateOrderStatusTransition(originalStatus, order.Status); err != nil {
+		if err := domain.ValidateOrderStatusTransition(originalStatus, order.Status); err != nil {
 			return err
 		}
 		if order.Version != originalVersion {
@@ -912,10 +911,10 @@ func (r *OrderRepository) RecordFill(
 			"updated_at":               updatedAt,
 			"version":                  gorm.Expr("version + 1"),
 		}
-		if order.Status == model.OrderStatusFilled {
+		if order.Status == OrderStatusFilled {
 			updates["closed_at"] = updatedAt
 		}
-		result := tx.Model(&model.Order{}).
+		result := tx.Model(&Order{}).
 			Where("id = ? AND user_id = ? AND version = ? AND status = ?", orderID, userID, originalVersion, originalStatus).
 			Updates(updates)
 		if result.Error != nil {
@@ -927,7 +926,7 @@ func (r *OrderRepository) RecordFill(
 
 		order.Version = originalVersion + 1
 		order.UpdatedAt = updatedAt
-		if order.Status == model.OrderStatusFilled {
+		if order.Status == OrderStatusFilled {
 			order.ClosedAt = &updatedAt
 		}
 		resultingOrder = &order
@@ -947,16 +946,16 @@ func (r *OrderRepository) RecordFill(
 func (r *OrderRepository) resolveDuplicateFill(
 	ctx context.Context,
 	userID uuid.UUID,
-	requested *model.Fill,
-) (*model.Order, bool, error) {
-	var existing model.Fill
+	requested *Fill,
+) (*Order, bool, error) {
+	var existing Fill
 	if err := r.db.WithContext(ctx).Where("execution_id = ?", requested.ExecutionID).First(&existing).Error; err != nil {
 		return nil, false, fmt.Errorf("resolve duplicate execution: %w", err)
 	}
 	if !sameExecution(&existing, requested) {
 		return nil, false, ErrDuplicateExecutionID
 	}
-	var order model.Order
+	var order Order
 	if err := r.db.WithContext(ctx).
 		Where("id = ? AND user_id = ?", existing.OrderID, userID).
 		First(&order).Error; err != nil {
@@ -965,7 +964,7 @@ func (r *OrderRepository) resolveDuplicateFill(
 	return &order, false, nil
 }
 
-func sameExecution(existing, requested *model.Fill) bool {
+func sameExecution(existing, requested *Fill) bool {
 	return existing.ExecutionID == requested.ExecutionID &&
 		existing.OrderID == requested.OrderID &&
 		existing.Quantity == requested.Quantity &&
